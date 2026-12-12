@@ -1,5 +1,15 @@
 # Changelog · Backend
 
+## 2026-12-12 — Ajustar saldo de tarjetas y deudas al del banco (migración 027)
+| Funcionalidad | Archivo | Cambio | Motivo | Impacto |
+|---|---|---|---|---|
+| Tipo de movimiento | sql/027_ajuste_saldo_deuda.sql (nuevo) | `movimientos_deuda.Tipo` admite `'Ajuste'`. No usa `information_schema` | Poder cuadrar el saldo con el banco cuando se pierde la traza | **Ejecutar con respaldo**; las filas existentes no cambian |
+| Ajustar saldo | Deudas/Deudas.php (acción `ajustarSaldo`) | Recibe `saldoBanco` (y `moneda` COP/USD, `fecha`, `nota` opcionales); calcula la diferencia con el saldo de la app en esa moneda y la guarda como `Ajuste` con signo (+ sube, − baja). Si ya cuadra no registra nada. Nota por defecto: «Ajuste al saldo del banco (la app calculaba $X)» | Igual que «Corregir saldo» de los lugares de guardado | Responde `{id, ajuste, saldo, moneda}`. USD solo en tarjetas y con la migración 018. Sin la 027 responde un error claro |
+| No es pago ni gasto | lib.php (`fechasCicloActual`), Deudas.php | El ajuste no cuenta para «pago cubierto» (solo `Abono`), no crea movimiento en el presupuesto y no entra en `totalAbonos` ni en `totalCargos` | Un ajuste no debe silenciar la alerta del próximo pago ni mover el presupuesto | El saldo y el historial sí lo incluyen |
+| Listado | Deudas.php (`seleccionDeuda`, `formatearDeuda`), lib.php (`progresoDeuda`, `diferenciaAjusteSaldo`, `deudaTieneAjuste`) | Nuevo campo `totalAjustes` (neto, pesos). `progreso` se calcula como (base − saldo) / base, con base = inicial + cargos + ajustes que subieron la deuda | Sin ajustes da exactamente lo mismo que antes | Sin cambio para quien no use ajustes |
+| Corregir/eliminar | Deudas.php (`actualizarMovimiento`) | Un ajuste no se edita (se elimina y se vuelve a ajustar); eliminarlo funciona como cualquier movimiento manual | Editarlo dejaría la diferencia sin sentido | — |
+| Pruebas | tests/run.php | 12 pruebas nuevas de `diferenciaAjusteSaldo` y `progresoDeuda` | — | `php tests/run.php`: 49 pruebas |
+
 ## 2026-11-05 — Plantilla: solo lo que falta y sin duplicar provisiones
 | Funcionalidad | Archivo | Cambio | Motivo | Impacto |
 |---|---|---|---|---|
