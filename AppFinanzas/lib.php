@@ -264,7 +264,8 @@ function deudaTieneMoneda() {
     return $tiene;
 }
 
-// Saldo de una deuda (alias d) en una moneda: saldo inicial + cargos + intereses - abonos de esa moneda.
+// Saldo de una deuda (alias d) en una moneda: saldo inicial + cargos + intereses + ajustes - abonos de esa moneda.
+// Los ajustes (migración 027) guardan la diferencia con signo, por eso entran en la rama ELSE sin tratamiento especial.
 // El saldo en pesos NUNCA incluye movimientos en dólares (no se convierten ni se suman).
 function sqlSaldoDeuda($moneda = 'COP') {
     $tiene = deudaTieneMoneda();
@@ -281,6 +282,40 @@ function sqlSaldoDeuda($moneda = 'COP') {
 // Condición SQL para limitar sumas de movimientos_deuda (alias md) a pesos; vacía sin la migración 018.
 function sqlSoloPesosDeuda() {
     return deudaTieneMoneda() ? " AND md.Moneda = 'COP'" : "";
+}
+
+// Migración 027: movimientos_deuda.Tipo admite 'Ajuste' («Ajustar saldo al del banco»).
+// Usa SHOW COLUMNS y no information_schema, porque el usuario de la base de DEV no tiene permiso sobre information_schema.
+function deudaTieneAjuste() {
+    global $mysql;
+    static $tiene = null;
+    if ($tiene === null) {
+        try {
+            $r = $mysql->query("SHOW COLUMNS FROM movimientos_deuda LIKE 'Tipo'");
+            $fila = $r ? $r->fetch_assoc() : null;
+            $tiene = $fila !== null && stripos((string)$fila['Type'], "'Ajuste'") !== false;
+        } catch (mysqli_sql_exception $e) {
+            error_log('[AppFinanzas] deudaTieneAjuste: ' . $e->getMessage());
+            $tiene = false;
+        }
+    }
+    return $tiene;
+}
+
+// Diferencia que se registra al ajustar una deuda al saldo del banco (con signo, redondeada a centavos):
+// positiva = el banco muestra más deuda que la app; negativa = muestra menos. 0.0 = ya cuadra.
+function diferenciaAjusteSaldo($saldoApp, $saldoBanco) {
+    $dif = round((float)$saldoBanco - (float)$saldoApp, 2);
+    return abs($dif) < 0.005 ? 0.0 : $dif;
+}
+
+// Avance del pago de una deuda (0..1): cuánto se ha bajado respecto a lo máximo que se llegó a deber.
+// base = saldo inicial + cargos/intereses + ajustes que subieron la deuda. Sin ajustes da lo mismo que abonos / (inicial + cargos).
+// Los ajustes que bajan la deuda (pagos que no se registraron) cuentan como avance, porque bajan el saldo.
+function progresoDeuda($saldoInicial, $cargos, $ajustesSubida, $saldoActual) {
+    $base = (float)$saldoInicial + (float)$cargos + max(0.0, (float)$ajustesSubida);
+    if ($base <= 0) return 0;
+    return round(min(1, max(0, ($base - (float)$saldoActual) / $base)), 4);
 }
 
 // Próxima fecha (Y-m-d) en que cae el día $dia (1-31) a partir de hoy, ajustando a meses cortos. null si no hay día.
@@ -314,6 +349,7 @@ function fechaDiaEnPeriodo($dia, $ini, $fin) {
 
 // Fechas de pago/corte que se muestran: las del mes financiero ACTUAL (el pago entra en el presupuesto de este mes aunque ya
 // haya pasado); el corte es el del ciclo que se paga (anterior al pago). 'cubierto' = ya hay abonos desde ese corte.
+// Solo cuentan los 'Abono': un 'Ajuste' al saldo del banco NO es un pago y no silencia la alerta del ciclo.
 function fechasCicloActual($f) {
     global $mysql;
     $hoyTxt = date('Y-m-d');

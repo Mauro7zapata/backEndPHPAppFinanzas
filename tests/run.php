@@ -81,5 +81,21 @@ igual(1, $r2['cuotasVencidas'], 'vencida el 10 nov');
 igual(9, $r2['diasMaxAtraso'], 'días de atraso');
 igual(642000.0, $r2['valorVencido'], 'valor vencido (interés + capital)');
 
+echo "diferenciaAjusteSaldo (ajustar deuda al saldo del banco)\n";
+igual(150000.0, diferenciaAjusteSaldo(1000000, 1150000), 'el banco muestra más deuda: ajuste positivo');
+igual(-80000.0, diferenciaAjusteSaldo(1000000, 920000), 'el banco muestra menos deuda: ajuste negativo');
+igual(0.0, diferenciaAjusteSaldo(1000000, 1000000), 'ya cuadra: sin ajuste');
+igual(0.0, diferenciaAjusteSaldo(250.10, '250.104'), 'diferencias menores a medio centavo no se registran');
+igual(-12.35, diferenciaAjusteSaldo(112.35, 100), 'dólares con centavos');
+igual(-500000.0, diferenciaAjusteSaldo(500000, 0), 'el banco dice que ya no debes nada');
+
+echo "progresoDeuda\n";
+igual(0.25, progresoDeuda(800000, 200000, 0, 750000), 'sin ajustes = abonos / (inicial + cargos)');
+igual(0, progresoDeuda(0, 0, 0, 0), 'sin base = 0');
+igual(0.0, progresoDeuda(1000000, 0, 100000, 1100000), 'ajuste que sube la deuda no cuenta como avance');
+igual(0.1, progresoDeuda(1000000, 0, 0, 900000), 'ajuste que baja la deuda cuenta como avance');
+igual(1.0, progresoDeuda(1000000, 0, 0, 0), 'pagada del todo = 100 %');
+igual(0.0, progresoDeuda(1000000, 0, 0, 1200000), 'saldo mayor que la base no da avance negativo');
+
 echo "\n$total pruebas, $fallos fallas\n";
 exit($fallos > 0 ? 1 : 0);

@@ -10,8 +10,11 @@ header('Content-Type: application/json; charset=utf-8');
 //   GET  Deudas.php?id=N       -> una deuda con sus últimos movimientos
 //   GET  Deudas.php?historial=1 -> evolución del saldo total en pesos (gráfico)
 //   POST Deudas.php (JSON)     -> accion: crear | actualizar | eliminar | movimiento | actualizarMovimiento | eliminarMovimiento
+//                                         | ajustarSaldo {idDeuda, saldoBanco, moneda?, fecha?, nota?}
 //
-// Saldo actual = saldoInicial + cargos + intereses - abonos.
+// Saldo actual = saldoInicial + cargos + intereses + ajustes - abonos.
+// Un 'Ajuste' (migración 027) es la diferencia con signo entre el saldo del banco y el de la app: no es un pago
+// (no marca «pago cubierto») ni pasa al presupuesto. Se borra como cualquier movimiento manual, pero no se edita.
 // Los abonos de los gastos del presupuesto vinculados a la deuda se crean solos (ver lib.php).
 
 const TIPOS_DEUDA = ['Tarjeta', 'Prestamo', 'Informal'];
@@ -48,7 +51,9 @@ function seleccionDeuda($where = '') {
     $pesos = sqlSoloPesosDeuda();
     return "SELECT d.*, " . sqlSaldoDeuda('COP') . " AS saldoActual, " . sqlSaldoDeuda('USD') . " AS saldoUsd,
         COALESCE((SELECT SUM(md.Valor) FROM movimientos_deuda md WHERE md.idDeuda = d.idDeuda AND md.Tipo = 'Abono'$pesos), 0) AS totalAbonos,
-        COALESCE((SELECT SUM(md.Valor) FROM movimientos_deuda md WHERE md.idDeuda = d.idDeuda AND md.Tipo <> 'Abono'$pesos), 0) AS totalCargos
+        COALESCE((SELECT SUM(md.Valor) FROM movimientos_deuda md WHERE md.idDeuda = d.idDeuda AND md.Tipo NOT IN ('Abono','Ajuste')$pesos), 0) AS totalCargos,
+        COALESCE((SELECT SUM(md.Valor) FROM movimientos_deuda md WHERE md.idDeuda = d.idDeuda AND md.Tipo = 'Ajuste'$pesos), 0) AS totalAjustes,
+        COALESCE((SELECT SUM(md.Valor) FROM movimientos_deuda md WHERE md.idDeuda = d.idDeuda AND md.Tipo = 'Ajuste' AND md.Valor > 0$pesos), 0) AS ajustesSubida
         FROM deudas d $filtro ORDER BY d.Activa DESC, d.Tipo, d.Nombre";
 }
 
@@ -56,7 +61,6 @@ function formatearDeuda($f) {
     $ciclo = fechasCicloActual($f);
     $saldo = round((float)$f['saldoActual'], 2);
     $cupo = $f['CupoTotal'] !== null ? (float)$f['CupoTotal'] : null;
-    $base = (float)$f['SaldoInicial'] + (float)$f['totalCargos'];
     return [
         'idDeuda' => (int)$f['idDeuda'],
         'nombre' => $f['Nombre'],
@@ -80,7 +84,9 @@ function formatearDeuda($f) {
         'activa' => (int)$f['Activa'] === 1,
         'notas' => $f['Notas'],
         'totalAbonos' => (float)$f['totalAbonos'],
-        'progreso' => $base > 0 ? round(min(1, (float)$f['totalAbonos'] / $base), 4) : 0,
+        // Suma neta de los ajustes al saldo del banco en pesos (positiva = subieron la deuda).
+        'totalAjustes' => round((float)($f['totalAjustes'] ?? 0), 2),
+        'progreso' => progresoDeuda($f['SaldoInicial'], $f['totalCargos'], $f['ajustesSubida'] ?? 0, $saldo),
     ];
 }
 
@@ -335,7 +341,7 @@ function procesarDeuda($d) {
                 $fecha = $d['fecha'] ?? '';
                 if (!appfinanzas_fecha_valida($fecha)) { echo json_encode(['error' => 'La fecha no es válida (use AAAA-MM-DD)']); return; }
                 $nota = isset($d['nota']) && trim((string)$d['nota']) !== '' ? mb_substr(trim($d['nota']), 0, 250, 'UTF-8') : null;
-                $q = $mysql->prepare("SELECT md.idMovimiento FROM movimientos_deuda md INNER JOIN deudas d ON d.idDeuda = md.idDeuda
+                $q = $mysql->prepare("SELECT md.idMovimiento, md.Tipo FROM movimientos_deuda md INNER JOIN deudas d ON d.idDeuda = md.idDeuda
                     WHERE md.idMovDeuda = ? AND d.IdUsuario = ?");
                 $q->bind_param('ii', $id, $uid);
                 $q->execute();
@@ -343,6 +349,8 @@ function procesarDeuda($d) {
                 if (!$fila) { echo json_encode(['error' => 'El movimiento no existe']); return; }
                 // Los abonos que vienen del presupuesto se corrigen en el movimiento del gasto.
                 if ($fila['idMovimiento'] !== null) { echo json_encode(['error' => 'Este abono viene del presupuesto: corrígelo en el movimiento del gasto']); return; }
+                // Un ajuste depende del saldo que había al hacerlo: editarlo dejaría la cuenta sin sentido.
+                if ($fila['Tipo'] === 'Ajuste') { echo json_encode(['error' => 'Un ajuste de saldo no se edita: elimínalo y vuelve a ajustar el saldo al del banco']); return; }
                 if (deudaTieneMoneda() && isset($d['moneda'])) {
                     $moneda = strtoupper(trim((string)$d['moneda']));
                     if (!in_array($moneda, ['COP', 'USD'], true)) { echo json_encode(['error' => 'Moneda no válida']); return; }
@@ -356,6 +364,48 @@ function procesarDeuda($d) {
                 }
                 $stmt->execute();
                 echo json_encode(['updated' => true]);
+                break;
+
+            case 'ajustarSaldo': // el usuario escribe el saldo que muestra el banco; la diferencia queda como movimiento 'Ajuste'
+                $id = appfinanzas_entero($d['idDeuda'] ?? null);
+                if ($id === null) { echo json_encode(['error' => 'Identificador de deuda no válido']); return; }
+                $deudaFila = deudaDelUsuario($id);
+                if (!$deudaFila) { echo json_encode(['error' => 'La deuda no existe']); return; }
+                if (!deudaTieneAjuste()) { echo json_encode(['error' => 'Falta ejecutar la migración 027 (ajuste de saldo en deudas) en la base de datos.']); return; }
+                $real = $d['saldoBanco'] ?? null;
+                if ($real === null || $real === '' || !is_numeric($real) || (float)$real < 0 || (float)$real >= 1000000000) {
+                    echo json_encode(['error' => 'Escribe el saldo que muestra el banco (0 o más)']); return;
+                }
+                $fecha = $d['fecha'] ?? date('Y-m-d');
+                if (!appfinanzas_fecha_valida($fecha)) { echo json_encode(['error' => 'La fecha no es válida (use AAAA-MM-DD)']); return; }
+                $moneda = strtoupper(trim((string)($d['moneda'] ?? 'COP')));
+                if (!in_array($moneda, ['COP', 'USD'], true)) { echo json_encode(['error' => 'Moneda no válida']); return; }
+                if ($moneda === 'USD') {
+                    if (!deudaTieneMoneda()) { echo json_encode(['error' => 'Falta ejecutar la migración 018 (monedas en deudas) en la base de datos.']); return; }
+                    if (($deudaFila['Tipo'] ?? '') !== 'Tarjeta') { echo json_encode(['error' => 'Solo las tarjetas de crédito tienen saldo en dólares']); return; }
+                }
+                // Saldo que calcula la app en esa moneda (misma fórmula que el listado; pesos y dólares nunca se mezclan).
+                $q = $mysql->prepare("SELECT " . sqlSaldoDeuda($moneda) . " AS saldo FROM deudas d WHERE d.idDeuda = ? AND d.IdUsuario = ?");
+                $q->bind_param('ii', $id, $uid);
+                $q->execute();
+                $actual = round((float)($q->get_result()->fetch_assoc()['saldo'] ?? 0), 2);
+                $dif = diferenciaAjusteSaldo($actual, $real);
+                if ($dif == 0.0) { echo json_encode(['ajuste' => 0.0, 'saldo' => $actual, 'moneda' => $moneda]); break; }
+                $nota = trim((string)($d['nota'] ?? ''));
+                if ($nota === '') {
+                    $nota = 'Ajuste al saldo del banco (la app calculaba ' . ($moneda === 'USD' ? 'US$' . number_format($actual, 2, ',', '.') : '$' . number_format($actual, 0, ',', '.')) . ')';
+                }
+                $nota = mb_substr($nota, 0, 250, 'UTF-8');
+                $tipoAj = 'Ajuste';
+                if (deudaTieneMoneda()) {
+                    $stmt = $mysql->prepare("INSERT INTO movimientos_deuda (idDeuda, Tipo, Valor, Fecha, Nota, Moneda) VALUES (?, ?, ?, ?, ?, ?)");
+                    $stmt->bind_param('isdsss', $id, $tipoAj, $dif, $fecha, $nota, $moneda);
+                } else {
+                    $stmt = $mysql->prepare("INSERT INTO movimientos_deuda (idDeuda, Tipo, Valor, Fecha, Nota) VALUES (?, ?, ?, ?, ?)");
+                    $stmt->bind_param('isdss', $id, $tipoAj, $dif, $fecha, $nota);
+                }
+                $stmt->execute();
+                echo json_encode(['id' => $mysql->insert_id, 'ajuste' => $dif, 'saldo' => round((float)$real, 2), 'moneda' => $moneda], JSON_UNESCAPED_UNICODE);
                 break;
 
             case 'eliminarMovimiento':
