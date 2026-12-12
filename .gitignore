@@ -1,3 +1,5 @@
 # Credenciales y claves: nunca al repositorio
 AppFinanzas/config.local.php
 *.local.php
+# Datos de conexión del despliegue a DEV
+scripts/*.local
