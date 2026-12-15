@@ -200,9 +200,11 @@ function aplicarPlantilla($data) {
             if (isset($existentes[claveGasto($g['nombre'], $g['idCategoria'])])) { $omitidos++; continue; }
             $costo = (float)$g['costoPrevisto'];
             $fechaLimite = fechaLimiteDelMes($g['diaLimite'], $mes, $anho);
-            $fechaPago = $fechaLimite ?? sprintf('%04d-%02d-01', $anho, $mes);
+            // Es un gasto nuevo: nace sin valor pagado y sin fecha de pago ('0000-00-00' = sin pago, como en Gastos.php).
+            $pagado = 0.0;
+            $fechaPago = '0000-00-00';
             $obs = $g['observaciones'] ?? '';
-            $ins->bind_param('isddsssiii', $g['idCategoria'], $g['nombre'], $costo, $costo, $fechaLimite, $fechaPago, $obs, $idEstado, $idPresupuesto, $g['idDeuda']);
+            $ins->bind_param('isddsssiii', $g['idCategoria'], $g['nombre'], $costo, $pagado, $fechaLimite, $fechaPago, $obs, $idEstado, $idPresupuesto, $g['idDeuda']);
             $ins->execute();
             $insertados++;
         }

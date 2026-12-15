@@ -428,6 +428,14 @@ function sqlSeparadoGasto($g = 'g', $e = 'e') {
         WHEN $e.NombreEstado = 'Acumulado' THEN $g.valorGastosMovimiento ELSE 0 END)";
 }
 
+// Excedente de un gasto conectado a un lugar: lo gastado por encima de lo previsto. Ese dinero sale del lugar (bolsillo),
+// así que resta de su saldo. Solo aplica a gastos con lugar en Guardado o Pagado (un Guardado que se completa pasa a Pagado);
+// en Acumulado los movimientos son ahorro, no gasto, y nunca hay excedente.
+function sqlExcedenteGasto($g = 'g', $e = 'e') {
+    return "(CASE WHEN $g.idLugar IS NOT NULL AND $e.NombreEstado IN ('Guardado', 'Pagado')
+        THEN GREATEST($g.valorGastosMovimiento - $g.CostoPrevisto, 0) ELSE 0 END)";
+}
+
 // true si existe la tabla separado_usos (migración 014). Sin ella el saldo separado = lo aportado.
 function separadoTieneUsos() {
     global $mysql;
@@ -440,11 +448,13 @@ function separadoTieneUsos() {
 }
 
 // Saldo separado por lugar (clave 0 = «sin lugar»), de todos los meses:
-//   saldo = separado (Guardado: lo no gastado; Acumulado: movimientos) + ajustes - usado.
-// Cada elemento: guardado, acumulado, usado, ajuste, gastos, saldo.
+//   saldo = separado (Guardado: lo no gastado; Acumulado: movimientos) + ajustes - usado - excedente.
+// excedente = lo que los gastos conectados al lugar gastaron por encima de lo previsto (sqlExcedenteGasto).
+// Un saldo negativo es un descuadre: se gastó más de lo que había en el lugar.
+// Cada elemento: guardado, acumulado, usado, ajuste, excedente, gastos, saldo.
 function saldoSeparadoPorLugar() {
     global $mysql, $uid;
-    $vacio = function () { return ['guardado' => 0.0, 'acumulado' => 0.0, 'usado' => 0.0, 'ajuste' => 0.0, 'gastos' => 0, 'saldo' => 0.0]; };
+    $vacio = function () { return ['guardado' => 0.0, 'acumulado' => 0.0, 'usado' => 0.0, 'ajuste' => 0.0, 'excedente' => 0.0, 'gastos' => 0, 'saldo' => 0.0]; };
     $lugares = [];
     $colLugar = gastosTieneLugar() ? "COALESCE(g.idLugar, 0)" : "0";
     $q = $mysql->prepare("SELECT $colLugar AS l, e.NombreEstado AS est, COALESCE(SUM(" . sqlSeparadoGasto() . "), 0) AS t, COUNT(*) AS n
@@ -459,6 +469,20 @@ function saldoSeparadoPorLugar() {
         $lugares[$l][$f['est'] === 'Guardado' ? 'guardado' : 'acumulado'] += (float)$f['t'];
         $lugares[$l]['gastos'] += (int)$f['n'];
     }
+    if (gastosTieneLugar()) {
+        $q = $mysql->prepare("SELECT g.idLugar AS l, COALESCE(SUM(" . sqlExcedenteGasto() . "), 0) AS t
+            FROM gastos g INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
+            INNER JOIN estados e ON e.idEstado = g.IdEstado AND e.IdUsuario = p.IdUsuario
+            WHERE p.IdUsuario = ? AND g.idLugar IS NOT NULL AND g.valorGastosMovimiento > g.CostoPrevisto GROUP BY l");
+        $q->bind_param('i', $uid);
+        $q->execute();
+        foreach ($q->get_result()->fetch_all(MYSQLI_ASSOC) as $f) {
+            if ((float)$f['t'] <= 0) continue;
+            $l = (int)$f['l'];
+            if (!isset($lugares[$l])) $lugares[$l] = $vacio();
+            $lugares[$l]['excedente'] += (float)$f['t'];
+        }
+    }
     if (separadoTieneUsos()) {
         $q = $mysql->prepare("SELECT COALESCE(idLugar, 0) AS l, Tipo, COALESCE(SUM(Valor), 0) AS t FROM separado_usos WHERE IdUsuario = ? GROUP BY l, Tipo");
         $q->bind_param('i', $uid);
@@ -470,7 +494,8 @@ function saldoSeparadoPorLugar() {
         }
     }
     foreach ($lugares as $l => $v) {
-        $lugares[$l]['saldo'] = round($v['guardado'] + $v['acumulado'] + $v['ajuste'] - $v['usado'], 2);
+        $lugares[$l]['excedente'] = round($v['excedente'], 2);
+        $lugares[$l]['saldo'] = round($v['guardado'] + $v['acumulado'] + $v['ajuste'] - $v['usado'] - $v['excedente'], 2);
     }
     return $lugares;
 }
@@ -557,10 +582,11 @@ function provisionarAporteFondo($mes, $anho, $idPresupuesto) {
     $nombre = 'Aporte al fondo de inversión';
     $costo = (float)$valor;
     $obs = 'Lo que pagues aquí entra al fondo de inversión';
-    $fechaPago = sprintf('%04d-%02d-01', $anho, $mes);
+    $pagado = 0.0;
+    $fechaPago = '0000-00-00'; // gasto nuevo: sin pago todavía
     $ins = $mysql->prepare("INSERT INTO gastos (IdCategoria, NombreGasto, CostoPrevisto, CostoReal, FechaLimite, FechaPago, Observaciones, IdEstado, idPresupuesto, AporteFondo)
         VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 1)");
-    $ins->bind_param('isddssii', $cat, $nombre, $costo, $costo, $fechaPago, $obs, $idPendiente, $idPresupuesto);
+    $ins->bind_param('isddssii', $cat, $nombre, $costo, $pagado, $fechaPago, $obs, $idPendiente, $idPresupuesto);
     $ins->execute();
     return 1;
 }
@@ -595,10 +621,11 @@ function provisionarObligaciones($mes, $anho, $idPresupuesto) {
 
         $nombre = mb_substr('Provisión: ' . $o['Nombre'], 0, 100, 'UTF-8');
         $obs = 'Vence ' . $o['FechaVencimiento'];
-        $fechaPago = sprintf('%04d-%02d-01', $anho, $mes);
+        $pagado = 0.0;
+        $fechaPago = '0000-00-00'; // gasto nuevo: sin pago todavía
         $ins = $mysql->prepare("INSERT INTO gastos (IdCategoria, NombreGasto, CostoPrevisto, CostoReal, FechaLimite, FechaPago, Observaciones, IdEstado, idPresupuesto, idObligacion)
             VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)");
-        $ins->bind_param('isddssiii', $o['IdCategoria'], $nombre, $cuota, $cuota, $fechaPago, $obs, $idPendiente, $idPresupuesto, $o['idObligacion']);
+        $ins->bind_param('isddssiii', $o['IdCategoria'], $nombre, $cuota, $pagado, $fechaPago, $obs, $idPendiente, $idPresupuesto, $o['idObligacion']);
         $ins->execute();
         $insertados++;
     }

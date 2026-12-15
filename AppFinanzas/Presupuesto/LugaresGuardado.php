@@ -7,8 +7,9 @@ header('Content-Type: application/json; charset=utf-8');
 // Catálogo «lugares de guardado»: dónde tiene el usuario el dinero de los gastos Guardado/Acumulado
 // (bolsillo físico, bolsillo Nequi, meta Nequi...). Requiere la migración 012.
 //
-//   GET  LugaresGuardado.php                -> {lugares:[{idLugar, nombre, guardado, acumulado, usado, ajuste, saldo, gastos}],
-//                                               sinLugar:{...igual}, total}   (saldo = guardado + acumulado + ajuste - usado, de todos los meses)
+//   GET  LugaresGuardado.php                -> {lugares:[{idLugar, nombre, guardado, acumulado, usado, ajuste, excedente, saldo, gastos}],
+//                                               sinLugar:{...igual}, total}   (saldo = guardado + acumulado + ajuste - usado - excedente, de todos los meses)
+//        excedente = lo que los gastos conectados al lugar gastaron de más (sale del lugar). saldo < 0 = descuadre.
 //   GET  LugaresGuardado.php?historial=1&idLugar=ID -> {movimientos:[{idUso, fecha, tipo (Uso|Ajuste), valor, nota}]}  (idLugar 0 = sin lugar)
 //   GET  LugaresGuardado.php?origen=1&idLugar=ID -> {gastos:[{idGasto, nombre, estado, mes, anho, previsto, movimientos, aporte}], movimientos:[...como historial, sin límite],
 //                                                   aportado, usado, ajuste, saldo}   «de dónde sale el saldo»: cada gasto Guardado/Acumulado que aporta + usos y ajustes
@@ -63,9 +64,9 @@ function detalleLugares() {
     $filasLugares = $q->get_result()->fetch_all(MYSQLI_ASSOC); // leer antes de lanzar otras consultas
     $saldos = saldoSeparadoPorLugar();
     $fila = function ($id, $nombre, $v, $banco = null, $tipo = 'Bolsillo') {
-        $v = $v ?? ['guardado' => 0.0, 'acumulado' => 0.0, 'usado' => 0.0, 'ajuste' => 0.0, 'gastos' => 0, 'saldo' => 0.0];
+        $v = $v ?? ['guardado' => 0.0, 'acumulado' => 0.0, 'usado' => 0.0, 'ajuste' => 0.0, 'excedente' => 0.0, 'gastos' => 0, 'saldo' => 0.0];
         return ['idLugar' => $id, 'nombre' => $nombre, 'banco' => $banco, 'tipo' => $tipo, 'guardado' => $v['guardado'], 'acumulado' => $v['acumulado'],
-            'usado' => $v['usado'], 'ajuste' => $v['ajuste'], 'saldo' => $v['saldo'], 'total' => $v['saldo'], 'gastos' => $v['gastos']];
+            'usado' => $v['usado'], 'ajuste' => $v['ajuste'], 'excedente' => $v['excedente'], 'saldo' => $v['saldo'], 'total' => $v['saldo'], 'gastos' => $v['gastos']];
     };
     $lugares = [];
     $total = 0.0;
@@ -76,7 +77,7 @@ function detalleLugares() {
         unset($saldos[$id]);
     }
     // Lo que queda en $saldos[0] (y de lugares ya borrados) es «sin lugar asignado».
-    $sin = ['guardado' => 0.0, 'acumulado' => 0.0, 'usado' => 0.0, 'ajuste' => 0.0, 'gastos' => 0, 'saldo' => 0.0];
+    $sin = ['guardado' => 0.0, 'acumulado' => 0.0, 'usado' => 0.0, 'ajuste' => 0.0, 'excedente' => 0.0, 'gastos' => 0, 'saldo' => 0.0];
     foreach ($saldos as $v) foreach ($sin as $k => $_) $sin[$k] += $v[$k];
     $total += $sin['saldo'];
     return ['lugares' => $lugares, 'sinLugar' => $fila(0, 'Sin lugar asignado', $sin), 'total' => round($total, 2)];
@@ -98,26 +99,28 @@ function historialLugar($idLugar) {
 }
 
 // «De dónde sale el saldo» de un lugar (0 = sin lugar): los gastos Guardado/Acumulado que aportan (con su mes) más los usos y ajustes.
-// Usa exactamente la misma fórmula que saldoSeparadoPorLugar (sqlSeparadoGasto), por eso aporte + ajustes - usado = saldo.
+// Los gastos que gastaron de más (excedente) también salen, con aporte negativo: ese excedente se sacó del lugar.
+// Usa exactamente la misma fórmula que saldoSeparadoPorLugar (sqlSeparadoGasto - sqlExcedenteGasto), por eso aporte + ajustes - usado = saldo.
 function origenLugar($idLugar) {
     global $mysql, $uid;
     $colLugar = gastosTieneLugar() ? "COALESCE(g.idLugar, 0)" : "0";
+    $excedente = gastosTieneLugar() ? sqlExcedenteGasto() : "0";
     $q = $mysql->prepare("SELECT g.idGastos, g.NombreGasto, e.NombreEstado, p.Mes, p.Anho, g.CostoPrevisto, g.valorGastosMovimiento,
-            " . sqlSeparadoGasto() . " AS aporte
+            " . sqlSeparadoGasto() . " AS separado, $excedente AS excedente
         FROM gastos g INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
         INNER JOIN estados e ON e.idEstado = g.IdEstado AND e.IdUsuario = p.IdUsuario
-        WHERE p.IdUsuario = ? AND e.NombreEstado IN ('Guardado', 'Acumulado') AND $colLugar = ?
+        WHERE p.IdUsuario = ? AND (e.NombreEstado IN ('Guardado', 'Acumulado') OR $excedente > 0) AND $colLugar = ?
         ORDER BY p.Anho DESC, p.Mes DESC, g.NombreGasto");
     $q->bind_param('ii', $uid, $idLugar);
     $q->execute();
     $gastos = [];
     $aportado = 0.0;
     foreach ($q->get_result()->fetch_all(MYSQLI_ASSOC) as $f) {
-        $aporte = (float)$f['aporte'];
+        $aporte = (float)$f['separado'] - (float)$f['excedente'];
         $aportado += $aporte;
         $gastos[] = ['idGasto' => (int)$f['idGastos'], 'nombre' => $f['NombreGasto'], 'estado' => $f['NombreEstado'],
             'mes' => (int)$f['Mes'], 'anho' => (int)$f['Anho'], 'previsto' => (float)$f['CostoPrevisto'],
-            'movimientos' => (float)$f['valorGastosMovimiento'], 'aporte' => $aporte];
+            'movimientos' => (float)$f['valorGastosMovimiento'], 'aporte' => $aporte, 'excedente' => round((float)$f['excedente'], 2)];
     }
     $movs = historialLugar($idLugar);
     $usado = 0.0; $ajuste = 0.0;
