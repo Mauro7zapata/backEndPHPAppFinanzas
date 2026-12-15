@@ -1,5 +1,12 @@
 # Changelog · Backend
 
+## 2026-12-15 — Excedente de gastos sale del bolsillo y plantilla sin pago
+| Funcionalidad | Archivo | Cambio | Motivo | Impacto |
+|---|---|---|---|---|
+| Excedente | lib.php (`sqlExcedenteGasto`, `saldoSeparadoPorLugar`) | En gastos con lugar en estado Guardado o Pagado, lo que los movimientos superan al previsto se descuenta del saldo del lugar: saldo = guardado + acumulado + ajuste − usado − excedente | Lo gastado de más se perdía (Guardado pasa a Pagado y el separado se topaba en 0) | En DEV hoy: Velonet −9.000 y EmergenciaPadres −39.113 |
+| Detalle | Presupuesto/LugaresGuardado.php (`detalleLugares`, `origenLugar`), Inicio/DetalleCifra.php | Nuevo campo `excedente` por lugar y por gasto; «de dónde sale» incluye los gastos que se pasaron (aporte negativo); el detalle de la cifra dice «− gastado de más X» | Que el saldo cuadre con lo que se ve | Clientes viejos ignoran el campo |
+| Plantilla y provisiones | Presupuesto/Plantilla.php (`aplicarPlantilla`), lib.php (`provisionarAporteFondo`, `provisionarObligaciones`) | Los gastos nuevos nacen con `CostoReal = 0` y `FechaPago = '0000-00-00'` | Antes copiaban el valor y la fecha como si ya estuvieran pagados | Solo gastos creados desde ahora |
+
 ## 2026-12-12 — Ajustar saldo de tarjetas y deudas al del banco (migración 027)
 | Funcionalidad | Archivo | Cambio | Motivo | Impacto |
 |---|---|---|---|---|

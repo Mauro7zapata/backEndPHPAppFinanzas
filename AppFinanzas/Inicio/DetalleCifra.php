@@ -137,7 +137,8 @@ switch ($cifra) {
         foreach (saldoSeparadoPorLugar() as $id => $v) {
             $items[] = fila($nombres[(int)$id] ?? ('Lugar ' . $id), '',
                 'Guardado ' . number_format($v['guardado'], 0, ',', '.') . ' + acumulado ' . number_format($v['acumulado'], 0, ',', '.')
-                . ' − usado ' . number_format($v['usado'], 0, ',', '.') . ' ± ajustes ' . number_format($v['ajuste'], 0, ',', '.'), $v['saldo']);
+                . ' − usado ' . number_format($v['usado'], 0, ',', '.') . ' ± ajustes ' . number_format($v['ajuste'], 0, ',', '.')
+                . ($v['excedente'] > 0 ? ' − gastado de más ' . number_format($v['excedente'], 0, ',', '.') : ''), $v['saldo']);
         }
         break;
 }
