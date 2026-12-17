@@ -1,5 +1,21 @@
 # Changelog · Backend
 
+## 2026-12-16 — Auditoría financiera (migración 028)
+Hallazgos completos en el repositorio de la app: `docs/AUDITORIA_FINANCIERA_2026-12.md`.
+
+| Funcionalidad | Archivo | Cambio | Motivo | Impacto |
+|---|---|---|---|---|
+| Devoluciones | lib.php (`sqlValorMovimiento`, `sincronizarGastoEstado`), sql/028_devoluciones_restan.sql | Un «Ingreso» resta de lo gastado y no reabre un gasto pagado | Sumaba como gasto | Funciona con o sin la migración 028 |
+| Pagado a mano | lib.php (`completarPagoManual`, `ajustarGastoEditado`), Presupuesto/Gastos.php | Registra el movimiento que falta; subir el previsto reabre el gasto | Ese dinero no contaba ni bajaba la deuda | Solo al crear o editar; los gastos antiguos no se tocan |
+| Todo o nada | lib.php (`enTransaccion`), Movimientos.php, Gastos.php | Movimiento, estado y abono en una transacción | Un corte dejaba datos a medias | |
+| Ingresos extra | IngresosExtra.php, Presupuestos.php | Conserva lo anterior sin concepto (`sinConcepto`); editar no baja de la suma del detalle | Se borraban | Campo nuevo, opcional para la app |
+| Obligaciones | lib.php (`cerrarCicloObligacion`), Obligaciones.php, Alertas.php | Una sola regla de cierre, `descontarSeparado`, sin doble salto de año; `crear` devuelve el id | La notificación cerraba distinto que la app | |
+| Bolsillos | lib.php (`sqlSeparadoGasto`), LugaresGuardado.php | El aporte al fondo no cuenta como separado; eliminar un lugar conserva el total; «de dónde sale» suma todo | Dinero contado dos veces o creado | |
+| Deudas | lib.php (`pagoCicloCubierto`), Deudas.php | Cubierto desde el 90 % de la cuota; tope de mil millones; no paga desde un Acumulado | Un abono pequeño apagaba el aviso | Puede reaparecer algún aviso |
+| Inversiones | libInversiones.php, Fondo.php | Día de cobro en meses cortos, ampliar plazo, cobro repetido, `comprometido` y `sinCobrar`, tope de retiro | Cuotas corridas y patrimonio incompleto | Las cuotas ya creadas no cambian |
+| Reportes | Dashboard.php, DetalleCifra.php, Sugerencias.php, Exportar.php | Mismas cifras en todas partes, `deudas.totalUsd`, agenda sin repetidos | Las pantallas se contradecían | Campos nuevos, opcionales |
+| Pruebas | tests/integracion.php (nuevo), tests/run.php | 71 comprobaciones de extremo a extremo | No había | Solo corre contra una base local `aud*` |
+
 ## 2026-12-15 — Excedente de gastos sale del bolsillo y plantilla sin pago
 | Funcionalidad | Archivo | Cambio | Motivo | Impacto |
 |---|---|---|---|---|

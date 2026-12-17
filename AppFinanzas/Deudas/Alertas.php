@@ -35,7 +35,7 @@ function alertas($dias, $diasObligaciones) {
     $stmt->bind_param('iss', $uid, $hasta, $desde);
     $stmt->execute();
     foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $g) {
-        $falta = round((float)$g['CostoPrevisto'] - (float)$g['valorGastosMovimiento'], 2);
+        $falta = max(0.0, round((float)$g['CostoPrevisto'] - (float)$g['valorGastosMovimiento'], 2));
         $d = (int)$hoy->diff(new DateTime($g['FechaLimite']))->format('%r%a');
         $salida[] = [
             'clave' => 'gasto-' . $g['idGastos'],
@@ -144,11 +144,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             case 'pagarObligacion':
                 $id = appfinanzas_entero($d['idObligacion'] ?? null);
                 if ($id === null) { echo json_encode(['error' => 'Identificador no válido']); break; }
-                $ciclo = date('Y-m-01', strtotime('first day of next month'));
-                $stmt = $mysql->prepare("UPDATE obligaciones SET FechaVencimiento = DATE_ADD(FechaVencimiento, INTERVAL 1 YEAR), CicloInicio = ? WHERE idObligacion = ? AND IdUsuario = ?");
-                $stmt->bind_param('sii', $ciclo, $id, $uid);
-                $stmt->execute();
-                echo json_encode(['updated' => $stmt->affected_rows > 0]);
+                // Misma regla que Obligaciones.php «pagar».
+                echo json_encode(cerrarCicloObligacion($id, !empty($d['descontarSeparado'])) ?? ['updated' => false]);
                 break;
             default:
                 echo json_encode(['error' => 'Acción no válida']);

@@ -64,3 +64,19 @@ Pruebas manuales contra un servidor local:
 APPFINANZAS_CONFIG=/ruta/test_config.php php -S 127.0.0.1:8081 -t AppFinanzas
 curl -H "X-API-Key: <clave>" "http://127.0.0.1:8081/Inicio/Dashboard.php"
 ```
+
+### Pruebas de integración
+
+Comprueban las cuentas completas llamando a los endpoints. Solo aceptan un servidor en `127.0.0.1` y una base local cuyo
+nombre empiece por `aud`: **nunca contra DEV ni PRD**. Cada corrida registra un usuario nuevo y no borra nada.
+
+1. Levanta un MariaDB local vacío y crea una base `aud_algo`.
+2. Carga la estructura (exportación de phpMyAdmin **sin datos**, con triggers) y los tipos de inversión (`sql/016`).
+3. Crea un `config.php` fuera del repositorio con esa base (ver `config.example.php`).
+4. Ejecuta, con el puerto de tu MariaDB:
+
+```bash
+export APPFINANZAS_CONFIG=/ruta/config.php
+php -d mysqli.default_port=3399 -S 127.0.0.1:8092 -t . &
+php -d mysqli.default_port=3399 tests/integracion.php http://127.0.0.1:8092/AppFinanzas
+```

@@ -58,7 +58,7 @@ function consumoPorCategoria($idPresupuesto) {
     $s = $mysql->prepare("SELECT c.NombreCategoria AS nombre, SUM(g.valorGastosMovimiento) AS valor
         FROM gastos g INNER JOIN categoriagastos c ON c.idCategoriaGastos = g.IdCategoria AND c.IdUsuario = ?
         INNER JOIN estados e ON e.idEstado = g.IdEstado AND e.IdUsuario = c.IdUsuario
-        WHERE g.idPresupuesto = ? AND e.NombreEstado NOT IN ('Guardado','Acumulado')
+        WHERE g.idPresupuesto = ? AND e.NombreEstado NOT IN ('Guardado','Acumulado','No aplica')" . (gastosTieneAporteFondo() ? " AND g.AporteFondo = 0" : "") . "
         GROUP BY c.idCategoriaGastos, c.NombreCategoria HAVING valor > 0");
     $s->bind_param('ii', $uid, $idPresupuesto); $s->execute();
     $out = [];
@@ -83,10 +83,12 @@ if ($p) {
         FROM gastos g INNER JOIN estados e ON e.idEstado = g.IdEstado AND e.IdUsuario = ? WHERE g.idPresupuesto = ? GROUP BY e.NombreEstado");
     $s->bind_param('ii', $uid, $idP); $s->execute();
     foreach ($s->get_result()->fetch_all(MYSQLI_ASSOC) as $f) {
+        if ($f['estado'] === 'No aplica') continue; // ni se espera ni se paga este mes (igual que el Inicio)
         $nGastos += (int)$f['n']; $previsto += (float)$f['previsto']; $pagado += (float)$f['pagado'];
         if (in_array($f['estado'], ['Guardado', 'Acumulado'], true)) $ahorrado += (float)$f['separado'];
         if ($f['estado'] === 'Pagado') $nPagados += (int)$f['n'];
     }
+    $ahorrado += aporteFondoPagado($idP);
     $consumo = $pagado - $ahorrado;
 
     $s = $mysql->prepare("SELECT g.CostoPrevisto - g.valorGastosMovimiento AS falta, g.FechaLimite FROM gastos g
@@ -110,9 +112,10 @@ if ($p) {
         WHERE g.idPresupuesto = ?");
     $s->bind_param('ii', $uid, $idP); $s->execute();
     foreach ($s->get_result()->fetch_all(MYSQLI_ASSOC) as $f) {
+        if ($f['estado'] === 'No aplica') continue;
         $pv = (float)$f['previsto']; $pg = (float)$f['pagado'];
         $pagadoTotal += $pg;
-        $cerrado = in_array($f['estado'], ['Pagado', 'Guardado', 'Acumulado'], true);
+        $cerrado = in_array($f['estado'], ['Pagado', 'Guardado'], true); // un Acumulado incompleto aún pide plata (igual que «Por pagar»)
         $ahorro = in_array($f['estado'], ['Guardado', 'Acumulado'], true);
         if (!$cerrado && $pv - $pg > 0) {
             $pendientePago += $pv - $pg;
@@ -186,7 +189,8 @@ if ($cats && $catsAnt) {
         agregar('cat-sube', 'consejo', '🔍', "Gastaste " . pct($mayor['r']) . " más en {$mayor['n']}",
             'Son ' . cop($mayor['dif']) . ' más que el mes pasado (' . cop($mayor['v']) . ' en total). Revisa si fue algo puntual o un hábito nuevo.', 70, 'movimientos');
     }
-    if ($mejor) {
+    // A mitad de mes casi todo está por debajo del mes anterior: solo se celebra cuando el mes terminó o está por terminar.
+    if ($mejor && $periodoIni <= $hoy->format('Y-m-d') && (!$esMesActual || $diasRestantes <= 3)) {
         agregar('cat-baja', 'logro', '👏', "Redujiste " . pct(-$mejor['r']) . " en {$mejor['n']}",
             'Ahorraste ' . cop(-$mejor['dif']) . ' frente al mes pasado. Ese es el tipo de hábito que construye riqueza.', 45);
     }

@@ -90,6 +90,12 @@ function formatearDeuda($f) {
     ];
 }
 
+// Valor de un movimiento de deuda: mayor que 0 y hasta mil millones, el mismo tope del saldo inicial (un crédito hipotecario
+// pasa de los 100 millones que admite un gasto del presupuesto).
+function montoDeudaValido($v) {
+    return is_numeric($v) && $v > 0 && $v < 1000000000;
+}
+
 // Deuda del usuario autenticado (null si no existe o es de otro usuario).
 function deudaDelUsuario($id) {
     global $mysql, $uid;
@@ -236,7 +242,7 @@ function procesarDeuda($d) {
                 $id = appfinanzas_entero($d['idDeuda'] ?? null);
                 if ($id === null) { echo json_encode(['error' => 'Identificador de deuda no válido']); return; }
                 if (!in_array($d['tipo'] ?? '', TIPOS_MOVIMIENTO_DEUDA, true)) { echo json_encode(['error' => 'Tipo de movimiento no válido']); return; }
-                if (!appfinanzas_monto_valido($d['valor'] ?? null) || $d['valor'] <= 0) { echo json_encode(['error' => 'El valor no es válido']); return; }
+                if (!montoDeudaValido($d['valor'] ?? null)) { echo json_encode(['error' => 'El valor no es válido']); return; }
                 $fecha = $d['fecha'] ?? date('Y-m-d');
                 if (!appfinanzas_fecha_valida($fecha)) { echo json_encode(['error' => 'La fecha no es válida (use AAAA-MM-DD)']); return; }
                 $nota = $d['nota'] ?? null;
@@ -273,6 +279,7 @@ function procesarDeuda($d) {
                         }
                     }
                     if ($idGasto !== null && $idGasto > 0) {
+                        if (!appfinanzas_monto_valido($d['valor'])) { echo json_encode(['error' => 'Un pago desde el presupuesto no puede pasar de $100.000.000. Regístralo por partes.']); return; }
                         if ($bolsillo) {
                             $stmt = $mysql->prepare("SELECT g.NombreGasto FROM gastos g INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
                                 WHERE g.idGastos = ? AND g.idDeuda IS NULL AND p.IdUsuario = ?");
@@ -290,6 +297,11 @@ function procesarDeuda($d) {
                             $sq->bind_param('i', $idGasto);
                             $sq->execute();
                             $sf = $sq->get_result()->fetch_assoc();
+                            // En un Acumulado los movimientos son ahorro: el pago haría CRECER el saldo separado en vez de bajarlo.
+                            if ($sf && in_array($sf['NombreEstado'], ['Acumulado', 'No aplica'], true)) {
+                                echo json_encode(['error' => 'Ese gasto está en «' . $sf['NombreEstado'] . '» y no puede pagar una deuda. Elige uno Guardado o Pendiente.'], JSON_UNESCAPED_UNICODE);
+                                return;
+                            }
                             if ($sf && $sf['NombreEstado'] === 'Guardado' && (float)$d['valor'] > (float)$sf['restante'] + 0.5) {
                                 echo json_encode(['error' => 'Ese bolsillo solo tiene disponible $' . number_format(max((float)$sf['restante'], 0), 0, ',', '.') . ' y el pago es mayor.']);
                                 return;
@@ -337,11 +349,11 @@ function procesarDeuda($d) {
                 $id = appfinanzas_entero($d['idMovDeuda'] ?? null);
                 if ($id === null) { echo json_encode(['error' => 'Identificador no válido']); return; }
                 if (!in_array($d['tipo'] ?? '', TIPOS_MOVIMIENTO_DEUDA, true)) { echo json_encode(['error' => 'Tipo de movimiento no válido']); return; }
-                if (!appfinanzas_monto_valido($d['valor'] ?? null) || $d['valor'] <= 0) { echo json_encode(['error' => 'El valor no es válido']); return; }
+                if (!montoDeudaValido($d['valor'] ?? null)) { echo json_encode(['error' => 'El valor no es válido']); return; }
                 $fecha = $d['fecha'] ?? '';
                 if (!appfinanzas_fecha_valida($fecha)) { echo json_encode(['error' => 'La fecha no es válida (use AAAA-MM-DD)']); return; }
                 $nota = isset($d['nota']) && trim((string)$d['nota']) !== '' ? mb_substr(trim($d['nota']), 0, 250, 'UTF-8') : null;
-                $q = $mysql->prepare("SELECT md.idMovimiento, md.Tipo FROM movimientos_deuda md INNER JOIN deudas d ON d.idDeuda = md.idDeuda
+                $q = $mysql->prepare("SELECT md.idMovimiento, md.Tipo, d.Tipo AS TipoDeuda FROM movimientos_deuda md INNER JOIN deudas d ON d.idDeuda = md.idDeuda
                     WHERE md.idMovDeuda = ? AND d.IdUsuario = ?");
                 $q->bind_param('ii', $id, $uid);
                 $q->execute();
@@ -354,6 +366,7 @@ function procesarDeuda($d) {
                 if (deudaTieneMoneda() && isset($d['moneda'])) {
                     $moneda = strtoupper(trim((string)$d['moneda']));
                     if (!in_array($moneda, ['COP', 'USD'], true)) { echo json_encode(['error' => 'Moneda no válida']); return; }
+                    if ($moneda === 'USD' && $fila['TipoDeuda'] !== 'Tarjeta') { echo json_encode(['error' => 'Solo las tarjetas de crédito admiten movimientos en dólares']); return; }
                     $stmt = $mysql->prepare("UPDATE movimientos_deuda md INNER JOIN deudas d ON d.idDeuda = md.idDeuda
                         SET md.Tipo = ?, md.Valor = ?, md.Fecha = ?, md.Nota = ?, md.Moneda = ? WHERE md.idMovDeuda = ? AND md.idMovimiento IS NULL AND d.IdUsuario = ?");
                     $stmt->bind_param('sdsssii', $d['tipo'], $d['valor'], $fecha, $nota, $moneda, $id, $uid);

@@ -118,6 +118,15 @@ function invSumarMeses($fecha, $meses, $diaAncla = null) {
     return sprintf('%04d-%02d-%02d', $anho, $mes, min($dia, $ultimo));
 }
 
+// Día del mes en que caen las cuotas. Un préstamo del 31 pasa por febrero (28) y debe volver al 31 en marzo: si la última cuota
+// cayó a fin de mes solo porque ese mes es corto, se usa el día de inicio. Si el usuario movió la fecha, manda la fecha movida.
+function invDiaAncla($ultima, $inicio) {
+    $u = new DateTime($ultima);
+    $dia = (int)$u->format('j');
+    $diaInicio = (int)(new DateTime($inicio))->format('j');
+    return $dia === (int)$u->format('t') && $diaInicio > $dia ? $diaInicio : $dia;
+}
+
 // Inversión del usuario autenticado (null si no existe o es de otro usuario).
 function invCargar($idInversion) {
     global $mysql, $uid;
@@ -197,9 +206,11 @@ function invProponerCuota($inv, $cuotas, $modo) {
     $numero = $nro + 1;
 
     if ($ultima && $ultima['FechaPrevistaPago']) {
-        $fecha = invSumarMeses($ultima['FechaPrevistaPago'], 1);
+        $ancla = invDiaAncla($ultima['FechaPrevistaPago'], $inv['FechaInicio']);
+        $fecha = invSumarMeses($ultima['FechaPrevistaPago'], 1, $ancla);
     } else {
-        $fecha = invSumarMeses($inv['FechaInicio'], 1);
+        $ancla = (int)(new DateTime($inv['FechaInicio']))->format('j');
+        $fecha = invSumarMeses($inv['FechaInicio'], 1, $ancla);
     }
 
     if ($modo === 'anterior') {
@@ -220,7 +231,7 @@ function invProponerCuota($inv, $cuotas, $modo) {
         }
 
         $esUltima = ($nroCuotas > 0 && $numero >= $nroCuotas)
-            || ($fechaFin !== null && invSumarMeses($fecha, 1) > $fechaFin);
+            || ($fechaFin !== null && invSumarMeses($fecha, 1, $ancla) > $fechaFin);
         $interes = 0.0;
         $capitalCuota = 0.0;
         $dividendo = 0.0;
@@ -348,15 +359,22 @@ function invGuardarObservacion($idPlan, $texto, $anexar = true) {
 }
 
 // Marca una cuota como cobrada. Ajusta importes si se envían. Liquida la inversión si ya no queda nada por cobrar.
+// Repetir el cobro sin datos nuevos (doble toque en la notificación) no cambia nada: conserva la fecha en que se cobró.
 // Devuelve null si la cuota no existe; si no, ['cobrada' => true, 'liquidada' => bool].
 function invCobrarCuota($idPlan, $fecha = null, $interes = null, $capital = null, $dividendo = null, $observaciones = null, $reinvertir = null) {
     global $mysql, $uid;
-    $stmt = $mysql->prepare("SELECT p.idPlan, p.idInversion, p.InteresPagado, p.CapitalPagado, p.DividendoPagado FROM PlanPagos p
+    $stmt = $mysql->prepare("SELECT p.idPlan, p.idInversion, p.IdEstado, p.InteresPagado, p.CapitalPagado, p.DividendoPagado FROM PlanPagos p
         INNER JOIN Inversiones i ON i.idInversion = p.idInversion WHERE p.idPlan = ? AND i.IdUsuario = ?");
     $stmt->bind_param('ii', $idPlan, $uid);
     $stmt->execute();
     $p = $stmt->get_result()->fetch_assoc();
     if (!$p) return null;
+
+    if ((int)$p['IdEstado'] === (int)invEstadoId('Pagos', 'Cobrado') && !$fecha && $interes === null && $capital === null && $dividendo === null && $reinvertir === null) {
+        $obs = invObservacion($observaciones);
+        if ($obs !== null) invGuardarObservacion($idPlan, $obs);
+        return ['cobrada' => true, 'liquidada' => false, 'repetida' => true];
+    }
 
     $fecha = $fecha ?: date('Y-m-d');
     $interes = $interes === null ? (float)$p['InteresPagado'] : (float)$interes;
@@ -457,6 +475,11 @@ function invSincronizarPlan($idInversion) {
         $cobrado = invEstadoId('Pagos', 'Cobrado');
         $stmt->bind_param('iii', $idInversion, $cobrado, $uid);
         $stmt->execute();
+
+        // El plazo lo manda la fecha final: con el número de cuotas anterior, ampliar el plazo se detenía en la cuota vieja.
+        $cero = $mysql->prepare("UPDATE Inversiones SET NroCuotas = 0 WHERE idInversion = ? AND IdUsuario = ?");
+        $cero->bind_param('ii', $idInversion, $uid);
+        $cero->execute();
 
         $r = invGenerarCuotas($idInversion, true, false);
         $nuevas = $r['ok'] ? count($r['cuotas']) : 0;
@@ -686,6 +709,7 @@ function invCalcularResumen($hoy, $moneda = 'COP') {
     $porEstado = [];
     $lista = [];
     $desembolsado = 0.0; $retornos = 0.0; $perdido = 0.0; // para el fondo de inversión
+    $comprometido = 0.0; $sinCobrar = 0.0;
     $serieCapital = [];
     $limite30 = date('Y-m-d', strtotime('+30 days', strtotime($hoy)));
     // Cuotas que componen «Intereses del mes» y «Por cobrar (30 días)»: la app las lista al tocar esas tarjetas.
@@ -699,6 +723,10 @@ function invCalcularResumen($hoy, $moneda = 'COP') {
         $desembolsado += $r['capital'];
         $retornos += $r['capitalCobrado'] + $r['interesCobrado'] + $r['dividendoCobrado'];
         if (($r['estado'] ?? '') === 'Perdida') $perdido += $r['saldo'];
+        // «En proceso»: ya salió del disponible pero aún no está en la calle; sigue siendo tuyo.
+        if (($r['estado'] ?? '') === 'En proceso') $comprometido += $r['saldo'];
+        // Liquidada sin haber registrado todo el capital: ese dinero no está ni en el disponible ni en lo invertido; se informa.
+        if (($r['estado'] ?? '') === 'Liquidado' && $r['saldo'] > 0.5) $sinCobrar += $r['saldo'];
 
         $estado = $r['estado'] ?? 'Sin estado';
         if (!isset($porEstado[$estado])) $porEstado[$estado] = ['estado' => $estado, 'cantidad' => 0, 'capital' => 0.0];
@@ -772,7 +800,7 @@ function invCalcularResumen($hoy, $moneda = 'COP') {
     return [
         'moneda' => $moneda,
         'kpi' => $kpi,
-        'fondo' => invCalcularFondo($desembolsado, $retornos, $kpi['capitalActivo'], $perdido, $moneda),
+        'fondo' => invCalcularFondo($desembolsado, $retornos, $kpi['capitalActivo'], $perdido, $moneda, $comprometido, $sinCobrar),
         'meses' => array_values($meses),
         'historial' => invHistorialCapital($serieCapital, $hoy),
         'porTipo' => array_values($porTipo),
@@ -811,7 +839,7 @@ function invTotalesFondo($moneda = 'COP') {
     return $t;
 }
 
-function invCalcularFondo($desembolsado, $retornos, $invertido, $perdido, $moneda = 'COP') {
+function invCalcularFondo($desembolsado, $retornos, $invertido, $perdido, $moneda = 'COP', $comprometido = 0.0, $sinCobrar = 0.0) {
     try {
         $t = invTotalesFondo($moneda);
     } catch (mysqli_sql_exception $e) {
@@ -822,7 +850,9 @@ function invCalcularFondo($desembolsado, $retornos, $invertido, $perdido, $moned
         'moneda' => invMonedaValida($moneda),
         'disponible' => $disponible,
         'invertido' => round($invertido, 2),
-        'patrimonio' => round($disponible + $invertido, 2),
+        'comprometido' => round($comprometido, 2),
+        'sinCobrar' => round($sinCobrar, 2),
+        'patrimonio' => round($disponible + $invertido + $comprometido, 2),
         'ingresos' => $t['Ingreso'], 'ingresosPresupuesto' => $t['Presupuesto'], 'aporteMensual' => (float)parametroApp('aporte_fondo_mensual'), 'retiros' => $t['Retiro'], 'descuadre' => $t['Ajuste'],
         'cobrado' => round($retornos, 2), 'desembolsado' => round($desembolsado, 2), 'perdido' => round($perdido, 2),
         'movimientos' => $t['movimientos'],

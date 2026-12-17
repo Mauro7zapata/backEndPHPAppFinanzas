@@ -82,6 +82,15 @@ try {
             if (!validarValorFondo($d['valor'] ?? null)) { echo json_encode(['error' => 'El valor debe ser mayor que cero']); break; }
             $fecha = $d['fecha'] ?? date('Y-m-d');
             if (!appfinanzas_fecha_valida($fecha)) { echo json_encode(['error' => 'La fecha no es válida (AAAA-MM-DD)']); break; }
+            if ($d['accion'] === 'retiro') {
+                $e = estadoFondo($monedaFondo);
+                $disp = (float)($e['fondo']['disponible'] ?? 0);
+                if ($e !== null && (float)$d['valor'] > $disp + 0.005) {
+                    echo json_encode(['error' => 'El fondo solo tiene disponible ' . ($monedaFondo === 'USD' ? 'US$ ' : '$') . number_format(max($disp, 0), $monedaFondo === 'USD' ? 2 : 0, ',', '.')
+                        . '. Si de verdad tienes más, primero concilia el fondo con tu saldo real.']);
+                    break;
+                }
+            }
             $id = insertarMovFondo($fecha, $d['accion'] === 'ingreso' ? 'Ingreso' : 'Retiro', round((float)$d['valor'], 2), $d['nota'] ?? null, $monedaFondo);
             echo json_encode(['id' => $id]);
             break;

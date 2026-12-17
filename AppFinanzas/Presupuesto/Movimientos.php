@@ -59,6 +59,9 @@ function procesarMovimiento($data) {
                 if (!appfinanzas_gasto_es_propio($data['idGasto'])) { echo json_encode(['error' => 'El gasto asociado no existe']); break; }
                 list($moneda, $valorOrig, $tasa, $errMon) = leerMonedaMovimiento($data);
                 if ($errMon) { echo json_encode(['error' => $errMon]); break; }
+                // El movimiento, el estado del gasto y el abono a la deuda quedan juntos o no queda ninguno.
+                $idNuevo = enTransaccion(function () use ($data, $moneda, $valorOrig, $tasa) {
+                global $mysql;
                 if (movimientosTieneMoneda()) {
                     $stmt = $mysql->prepare("INSERT INTO movimientos (tipoMovimiento, valorMovimiento, nombreGasto, observacionMovimiento, fechaMovimiento, idGasto, Moneda, ValorOriginal, TasaCambio) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
                     if (!$stmt) throw new Exception($mysql->error);
@@ -72,6 +75,8 @@ function procesarMovimiento($data) {
                 $idNuevo = $mysql->insert_id;
                 sincronizarGasto($data['idGasto']);
                 sincronizarAbonoMovimiento($idNuevo);
+                return $idNuevo;
+                });
                 echo json_encode(['id' => $idNuevo]);
                 break;
 
@@ -91,6 +96,8 @@ function procesarMovimiento($data) {
                 // mismo UPDATE: la propiedad del movimiento ya quedó verificada arriba con el SELECT por usuario.
                 list($moneda, $valorOrig, $tasa, $errMon) = leerMonedaMovimiento($data);
                 if ($errMon) { echo json_encode(['error' => $errMon]); break; }
+                $actualizado = enTransaccion(function () use ($data, $moneda, $valorOrig, $tasa, $gastoAnterior) {
+                global $mysql;
                 if (movimientosTieneMoneda()) {
                     $stmt = $mysql->prepare("UPDATE movimientos SET tipoMovimiento = ?, valorMovimiento = ?, nombreGasto = ?, observacionMovimiento = ?, fechaMovimiento = ?, idGasto = ?, Moneda = ?, ValorOriginal = ?, TasaCambio = ? WHERE idMovimiento = ?");
                     if (!$stmt) throw new Exception($mysql->error);
@@ -105,6 +112,8 @@ function procesarMovimiento($data) {
                 sincronizarGasto($data['idGasto']);
                 sincronizarAbonoMovimiento($data['idMovimiento']);
                 if ($gastoAnterior !== null && $gastoAnterior != $data['idGasto']) sincronizarGasto($gastoAnterior);
+                return $actualizado;
+                });
                 echo json_encode(['updated' => $actualizado]);
                 break;
 
@@ -117,12 +126,16 @@ function procesarMovimiento($data) {
                 // Movimiento ajeno o inexistente: misma respuesta que un id que no existe.
                 if ($gastoAnterior === null) { echo json_encode(['deleted' => false]); break; }
                 // (Ver nota en 'actualizar': el trigger impide usar gastos en el DELETE; la propiedad ya se verificó arriba.)
+                $eliminado = enTransaccion(function () use ($data, $gastoAnterior) {
+                global $mysql;
                 $stmt = $mysql->prepare("DELETE FROM movimientos WHERE idMovimiento = ?");
                 if (!$stmt) throw new Exception($mysql->error);
                 $stmt->bind_param('i', $data['idMovimiento']);
                 $stmt->execute();
                 $eliminado = $stmt->affected_rows > 0;
                 if ($gastoAnterior !== null) sincronizarGasto($gastoAnterior);
+                return $eliminado;
+                });
                 echo json_encode(['deleted' => $eliminado]);
                 break;
 

@@ -68,7 +68,7 @@ switch ($cifra) {
         $titulo = 'Pagado';
         $explicacion = 'Lo ya movido en el mes: movimientos registrados en cada gasto. Un gasto Guardado cuenta su valor previsto aunque no tenga movimientos (ya está apartado).';
         foreach ($gastos as $g) {
-            if ($g['estado'] === 'No aplica' || (float)$g['efectivo'] <= 0) continue;
+            if ($g['estado'] === 'No aplica' || (float)$g['efectivo'] == 0.0) continue; // un neto negativo (solo devoluciones) también cuenta
             $d = $g['estado'] === 'Guardado' ? 'Guardado: cuenta lo previsto (o los movimientos si son más)'
                 : ($g['estado'] === 'Acumulado' ? 'Acumulado: aportes registrados' : 'Movimientos registrados');
             $items[] = fila($g['nombre'], $g['estado'], $d, $g['efectivo']);
