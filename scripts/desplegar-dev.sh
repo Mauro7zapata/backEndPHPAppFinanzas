@@ -14,7 +14,7 @@ remoto() { ssh -i "$SSH_CLAVE" -o IdentitiesOnly=yes -o BatchMode=yes -p "$SSH_P
 git fetch -q origin dev
 COMMIT=$(git rev-parse origin/dev)
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-git -c core.autocrlf=false archive "$COMMIT" .htaccess AppFinanzas sql tests README.md CHANGELOG.md AMBIENTES.md | tar -x -C "$TMP"
+git -c core.autocrlf=false archive "$COMMIT" .htaccess AppFinanzas MCP sql tests README.md CHANGELOG.md AMBIENTES.md | tar -x -C "$TMP"
 if find "$TMP" -name '*.local.php' | grep -q .; then echo "ERROR: hay un archivo de configuración local en git"; exit 1; fi
 while IFS= read -r f; do php -l "$f" >/dev/null || { echo "ERROR de sintaxis: $f"; exit 1; }; done < <(find "$TMP" -name '*.php')
 (cd "$TMP" && php tests/run.php | tail -1)
@@ -32,7 +32,7 @@ CODIGO=$(curl -s -o /dev/null -w '%{http_code}' "$URL/Estados.php")
 [ "$CODIGO" = 401 ] || { echo "ERROR: Estados.php respondió $CODIGO (se esperaba 401 sin sesión)"; exit 1; }
 echo "LISTO: DEV quedó igual a ${COMMIT:0:7}"
 # Lo que no es la API debe quedar cerrado desde internet (ver .htaccess de la raíz).
-for p in README.md sql/ tests/run.php; do
+for p in README.md sql/ tests/run.php MCP/lib/acceso.php MCP/config.mcp.local.php; do
   c=$(curl -s -o /dev/null -w '%{http_code}' "https://$SITIO/DEV/BackEnd_PresupuestosApp/$p")
   [ "$c" = 403 ] || echo "AVISO: $p respondió $c (se esperaba 403)"
 done

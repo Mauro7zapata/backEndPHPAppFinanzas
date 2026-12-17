@@ -1,5 +1,13 @@
 # Changelog · Backend
 
+## 2026-12-17 — Conector MCP remoto (solo lectura, DEV)
+| Funcionalidad | Archivo | Cambio | Motivo | Impacto |
+|---|---|---|---|---|
+| Conector MCP | MCP/ (nuevo): index.php, .htaccess, lib/, config.mcp.example.php | Servidor MCP sin estado (JSON-RPC por HTTP) con OAuth 2.1 (PKCE S256, un solo cliente registrado, login con la cuenta de AppFinanzas, lista de usuarios permitidos). 4 herramientas de lectura | Consultar el presupuesto desde Claude sin la PC encendida | Solo DEV (rechaza una `url_base` de PRD). Apagado sin `config.mcp.local.php` |
+| Tokens del conector en la API | AppFinanzas/db.php | `Bearer mcp_…` solo vale para GET de `Inicio/Dashboard.php` y `Presupuesto/Gastos.php`; sin la carpeta MCP, 401 | Que el conector no pueda escribir ni leer otra cosa | Los demás tokens no cambian |
+| Base de datos | sql/030_mcp_oauth.sql (nueva) | Tablas `mcp_codigos` y `mcp_tokens` (solo hashes) | | No toca tablas existentes |
+| Pruebas y despliegue | tests/mcp.php, tests/mcp_router.php, scripts/desplegar-dev.sh, README.md | 53 pruebas del flujo OAuth, herramientas y límites. El despliegue sube `MCP/` y comprueba que `lib/` y la configuración den 403 | | |
+
 ## 2026-12-17 — Cerrar desde internet lo que no es la API
 | Funcionalidad | Archivo | Cambio | Motivo | Impacto |
 |---|---|---|---|---|
