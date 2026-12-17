@@ -1,5 +1,12 @@
 # Changelog · Backend
 
+## 2026-12-17 — Aplicado en DEV
+| Funcionalidad | Archivo | Cambio | Motivo | Impacto |
+|---|---|---|---|---|
+| Gastos antiguos «Pagado» sin movimiento | Base de DEV (una vez, con respaldo previo) | 124 movimientos con la regla de `completarPagoManual`, nota «… (corrección 2026-12-17)» | Ese dinero no contaba en lo pagado | Cambia lo gastado de noviembre 2024 a enero 2026 en DEV. Producción sin tocar |
+| Devoluciones | sql/028_devoluciones_restan.sql | Ejecutada en DEV | Que la regla viva también en la base | Sin devoluciones previas: ningún total cambió |
+| Pruebas | tests/integracion.php | Centavos en pesos y dólares (78 comprobaciones) | Respaldar la corrección de decimales de la app | |
+
 ## 2026-12-16 — Auditoría financiera (migración 028)
 Hallazgos completos en el repositorio de la app: `docs/AUDITORIA_FINANCIERA_2026-12.md`.
 
