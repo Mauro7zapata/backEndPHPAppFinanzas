@@ -296,5 +296,29 @@ $txt = get('Configuracion/Exportar.php')['texto'];
 $p = tablero()['presupuesto'];
 casi(true, strpos($txt, 'previsto en gastos $' . number_format($p['previsto'], 0, ',', '.') . ' COP, pagado $' . number_format($p['pagado'], 0, ',', '.')) !== false, 'el archivo exportado dice el mismo previsto y pagado que el Inicio');
 
+echo "12. Origen de los movimientos (SMS / notificación) y huella anti-duplicados\n";
+$tieneOrigen = (int)uno("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'movimientos' AND column_name IN ('Origen','HuellaCaptura')") === 2;
+$g12 = gasto(0, 'Compra capturada', 50000);
+$m12 = mov($g12, 20000)['id'] ?? null;
+casi(true, $m12 > 0, 'sin origen se sigue creando como siempre');
+if ($tieneOrigen) {
+    casi('manual', uno("SELECT Origen FROM movimientos WHERE idMovimiento = $m12"), 'sin origen queda «manual»');
+    $h = hash('sha256', 'prueba-' . $correo);
+    $r1 = mov($g12, 15000, 'Gasto', ['origen' => 'sms', 'huellaCaptura' => $h]);
+    casi('sms', uno("SELECT Origen FROM movimientos WHERE idMovimiento = " . (int)($r1['id'] ?? 0)), 'se guarda el origen sms');
+    casi($h, uno("SELECT HuellaCaptura FROM movimientos WHERE idMovimiento = " . (int)($r1['id'] ?? 0)), 'y su huella');
+    $r2 = mov($g12, 15000, 'Gasto', ['origen' => 'notificacion', 'huellaCaptura' => strtoupper($h)]);
+    casi(true, ($r2['duplicado'] ?? false) === true && ($r2['id'] ?? 0) === $r1['id'], 'la misma huella (por notificación) no duplica: devuelve el id existente');
+    casi(35000, uno("SELECT valorGastosMovimiento FROM gastos WHERE idGastos = $g12"), 'el gasto suma solo una vez');
+    casi('notificacion', uno("SELECT Origen FROM movimientos WHERE idMovimiento = " . (int)(mov($g12, 1000, 'Gasto', ['origen' => 'notificacion'])['id'] ?? 0)), 'origen notificación sin huella');
+    $lista = get("Presupuesto/Movimientos.php?id=" . (int)$r1['id']);
+    casi('sms', $lista[0]['origen'] ?? null, 'la consulta devuelve el origen');
+} else {
+    echo "  (sin migración 029: solo se comprueba que lo manual sigue igual)\n";
+    casi('Falta ejecutar la migración 029 (origen de los movimientos) en la base de datos.', mov($g12, 1000, 'Gasto', ['origen' => 'sms'])['error'] ?? null, 'pedir origen sms sin la migración da un error claro');
+}
+casi('Origen no válido', mov($g12, 1000, 'Gasto', ['origen' => 'correo'])['error'] ?? null, 'origen desconocido se rechaza');
+casi('La huella de captura no es válida', mov($g12, 1000, 'Gasto', ['origen' => 'sms', 'huellaCaptura' => 'abc'])['error'] ?? null, 'huella mal formada se rechaza');
+
 echo "\n" . ($fallos ? "$fallos de $total pruebas FALLARON\n" : "$total pruebas OK\n");
 exit($fallos ? 1 : 0);

@@ -1,5 +1,11 @@
 # Changelog · Backend
 
+## 2026-12-17 — Origen de los movimientos (captura de SMS y notificaciones, fase 1)
+| Funcionalidad | Archivo | Cambio | Motivo | Impacto |
+|---|---|---|---|---|
+| Origen del movimiento | sql/029_movimientos_origen.sql (nueva), AppFinanzas/lib.php, AppFinanzas/Presupuesto/Movimientos.php | Columnas `Origen` (manual, sms, notificacion) y `HuellaCaptura` (SHA-256, índice único). `crear` acepta `origen` y `huellaCaptura`; si la huella ya existe responde `{id, duplicado:true}` sin insertar. Las consultas devuelven `origen` | Registrar los movimientos que la app detecta en avisos del banco sin duplicarlos | Sin la migración todo sigue igual (lo manual no cambia; pedir otro origen da un error claro). No cambia ningún cálculo |
+| Pruebas | tests/integracion.php | Sección 12: origen, huella, duplicados y errores (88 comprobaciones) | | |
+
 ## 2026-12-17 — Aplicado en DEV
 | Funcionalidad | Archivo | Cambio | Motivo | Impacto |
 |---|---|---|---|---|

@@ -42,6 +42,34 @@ function leerMonedaMovimiento($data) {
     return ['USD', $orig, $tasa, null];
 }
 
+/**
+ * Origen del movimiento ('manual', 'sms' o 'notificacion') y huella de captura (SHA-256 en hex, opcional).
+ * La huella la calcula la app con los datos extraídos del aviso del banco (nunca con el texto completo).
+ * Devuelve [origen, huella|null, error|null].
+ */
+function leerOrigenMovimiento($data) {
+    $origen = strtolower(trim((string)($data['origen'] ?? 'manual')));
+    if ($origen === '') $origen = 'manual';
+    if (!in_array($origen, ['manual', 'sms', 'notificacion'], true)) return [null, null, 'Origen no válido'];
+    $huella = strtolower(trim((string)($data['huellaCaptura'] ?? '')));
+    if ($huella === '') $huella = null;
+    elseif (!preg_match('/^[0-9a-f]{64}$/', $huella)) return [null, null, 'La huella de captura no es válida'];
+    if (($origen !== 'manual' || $huella !== null) && !movimientosTieneOrigen()) {
+        return [null, null, 'Falta ejecutar la migración 029 (origen de los movimientos) en la base de datos.'];
+    }
+    return [$origen, $huella, null];
+}
+
+/** Id del movimiento del usuario que ya tiene esta huella, o null. */
+function movimientoConHuella($huella) {
+    global $mysql, $uid;
+    $q = $mysql->prepare("SELECT m.idMovimiento " . SQL_MOVIMIENTO_PROPIO . " WHERE m.HuellaCaptura = ? AND p.IdUsuario = ?");
+    $q->bind_param('si', $huella, $uid);
+    $q->execute();
+    $f = $q->get_result()->fetch_assoc();
+    return $f ? (int)$f['idMovimiento'] : null;
+}
+
 // Condición de pertenencia: movimientos -> gastos -> presupuestos.IdUsuario (los movimientos no tienen dueño propio).
 const SQL_MOVIMIENTO_PROPIO = "FROM movimientos m INNER JOIN gastos g ON g.idGastos = m.idGasto
                 INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto";
@@ -59,18 +87,33 @@ function procesarMovimiento($data) {
                 if (!appfinanzas_gasto_es_propio($data['idGasto'])) { echo json_encode(['error' => 'El gasto asociado no existe']); break; }
                 list($moneda, $valorOrig, $tasa, $errMon) = leerMonedaMovimiento($data);
                 if ($errMon) { echo json_encode(['error' => $errMon]); break; }
-                // El movimiento, el estado del gasto y el abono a la deuda quedan juntos o no queda ninguno.
-                $idNuevo = enTransaccion(function () use ($data, $moneda, $valorOrig, $tasa) {
-                global $mysql;
-                if (movimientosTieneMoneda()) {
-                    $stmt = $mysql->prepare("INSERT INTO movimientos (tipoMovimiento, valorMovimiento, nombreGasto, observacionMovimiento, fechaMovimiento, idGasto, Moneda, ValorOriginal, TasaCambio) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                    if (!$stmt) throw new Exception($mysql->error);
-                    $stmt->bind_param('sdsssisdd', $data['tipoMovimiento'], $data['valorMovimiento'], $data['nombreGasto'], $data['observacionMovimiento'], $data['fechaMovimiento'], $data['idGasto'], $moneda, $valorOrig, $tasa);
-                } else {
-                    $stmt = $mysql->prepare("INSERT INTO movimientos (tipoMovimiento, valorMovimiento, nombreGasto, observacionMovimiento, fechaMovimiento, idGasto) VALUES (?, ?, ?, ?, ?, ?)");
-                    if (!$stmt) throw new Exception($mysql->error);
-                    $stmt->bind_param('sdsssi', $data['tipoMovimiento'], $data['valorMovimiento'], $data['nombreGasto'], $data['observacionMovimiento'], $data['fechaMovimiento'], $data['idGasto']);
+                list($origen, $huella, $errOri) = leerOrigenMovimiento($data);
+                if ($errOri) { echo json_encode(['error' => $errOri]); break; }
+                // Un aviso del banco que ya se registró (llegó por SMS y por notificación, o se tocó dos veces) no se duplica.
+                if ($huella !== null && ($existente = movimientoConHuella($huella)) !== null) {
+                    echo json_encode(['id' => $existente, 'duplicado' => true]);
+                    break;
                 }
+                // El movimiento, el estado del gasto y el abono a la deuda quedan juntos o no queda ninguno.
+                $idNuevo = enTransaccion(function () use ($data, $moneda, $valorOrig, $tasa, $origen, $huella) {
+                global $mysql;
+                $columnas = ['tipoMovimiento', 'valorMovimiento', 'nombreGasto', 'observacionMovimiento', 'fechaMovimiento', 'idGasto'];
+                $tipos = 'sdsssi';
+                $valores = [$data['tipoMovimiento'], $data['valorMovimiento'], $data['nombreGasto'], $data['observacionMovimiento'] ?? '', $data['fechaMovimiento'], $data['idGasto']];
+                if (movimientosTieneMoneda()) {
+                    array_push($columnas, 'Moneda', 'ValorOriginal', 'TasaCambio');
+                    $tipos .= 'sdd';
+                    array_push($valores, $moneda, $valorOrig, $tasa);
+                }
+                if (movimientosTieneOrigen()) {
+                    array_push($columnas, 'Origen', 'HuellaCaptura');
+                    $tipos .= 'ss';
+                    array_push($valores, $origen, $huella);
+                }
+                $marcas = implode(', ', array_fill(0, count($columnas), '?'));
+                $stmt = $mysql->prepare("INSERT INTO movimientos (" . implode(', ', $columnas) . ") VALUES ($marcas)");
+                if (!$stmt) throw new Exception($mysql->error);
+                $stmt->bind_param($tipos, ...$valores);
                 $stmt->execute();
                 $idNuevo = $mysql->insert_id;
                 sincronizarGasto($data['idGasto']);
@@ -143,6 +186,11 @@ function procesarMovimiento($data) {
                 echo json_encode(['error' => 'Acción no válida']);
         }
     } catch (mysqli_sql_exception $e) {
+        // 1062: dos envíos simultáneos del mismo aviso; el índice único dejó pasar solo uno.
+        if ($e->getCode() == 1062 && $accion === 'crear' && !empty($huella) && ($existente = movimientoConHuella($huella)) !== null) {
+            echo json_encode(['id' => $existente, 'duplicado' => true]);
+            return;
+        }
         error_log('[AppFinanzas] procesarMovimiento: ' . $e->getMessage());
         // 1452: el gasto asociado no existe
         echo json_encode(['error' => $e->getCode() == 1452 ? 'El gasto asociado no existe' : 'Error al procesar el movimiento']);
@@ -173,7 +221,8 @@ function consultarMovimientos() {
                 "idGasto" => $row['idGasto'],
                 "moneda" => $row['Moneda'] ?? 'COP',
                 "valorOriginal" => isset($row['ValorOriginal']) ? (float)$row['ValorOriginal'] : null,
-                "tasaCambio" => isset($row['TasaCambio']) ? (float)$row['TasaCambio'] : null
+                "tasaCambio" => isset($row['TasaCambio']) ? (float)$row['TasaCambio'] : null,
+                "origen" => $row['Origen'] ?? 'manual'
             ];
         }
         echo json_encode($response);
@@ -206,7 +255,8 @@ function consultarMovimientoId($id) {
                     "idCategoria"=> $row['idCategoria'],
                     "moneda" => $row['Moneda'] ?? 'COP',
                     "valorOriginal" => isset($row['ValorOriginal']) ? (float)$row['ValorOriginal'] : null,
-                    "tasaCambio" => isset($row['TasaCambio']) ? (float)$row['TasaCambio'] : null
+                    "tasaCambio" => isset($row['TasaCambio']) ? (float)$row['TasaCambio'] : null,
+                "origen" => $row['Origen'] ?? 'manual'
                 ];
             }
             echo json_encode($response);
@@ -242,7 +292,8 @@ function consultarMovimientosPorPresupuesto($idPresupuesto) {
                     "idCategoria"=> $row['idCategoria'],
                     "moneda" => $row['Moneda'] ?? 'COP',
                     "valorOriginal" => isset($row['ValorOriginal']) ? (float)$row['ValorOriginal'] : null,
-                    "tasaCambio" => isset($row['TasaCambio']) ? (float)$row['TasaCambio'] : null
+                    "tasaCambio" => isset($row['TasaCambio']) ? (float)$row['TasaCambio'] : null,
+                "origen" => $row['Origen'] ?? 'manual'
                 ];
             }
             echo json_encode($response);

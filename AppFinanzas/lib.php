@@ -353,6 +353,18 @@ function movimientosTieneMoneda() {
     return $tiene;
 }
 
+/** ¿Ya se ejecutó la migración 029 (origen y huella de los movimientos capturados de SMS/notificaciones)? */
+function movimientosTieneOrigen() {
+    global $mysql;
+    static $tiene = null;
+    if ($tiene === null) {
+        $r = $mysql->query("SELECT COUNT(*) AS n FROM information_schema.columns WHERE table_schema = DATABASE()
+            AND table_name = 'movimientos' AND column_name IN ('Origen','HuellaCaptura')");
+        $tiene = $r && (int)$r->fetch_assoc()['n'] === 2;
+    }
+    return $tiene;
+}
+
 function deudaTieneMoneda() {
     global $mysql;
     static $tiene = null;
