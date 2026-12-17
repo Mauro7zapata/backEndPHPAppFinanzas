@@ -1,0 +1,8 @@
+# Raíz del backend (DEV y PRD usan la misma copia del repositorio).
+# Solo se publican AppFinanzas/ (la API) y MCP/ (el conector). Todo lo demás de esta carpeta
+# (README, CHANGELOG, AMBIENTES, sql/, tests/, .git/, scripts/) responde 403 desde internet.
+# Sin <IfModule> a propósito: si faltara mod_rewrite, mejor un error 500 que dejar todo abierto.
+Options -Indexes
+RewriteEngine On
+RewriteRule ^(AppFinanzas|MCP)(/|$) - [L]
+RewriteRule ^ - [F]
