@@ -1,5 +1,10 @@
 # Changelog · Backend
 
+## 2026-12-17 — Cerrar desde internet lo que no es la API
+| Funcionalidad | Archivo | Cambio | Motivo | Impacto |
+|---|---|---|---|---|
+| Exposición de archivos | .htaccess (nuevo, raíz), scripts/desplegar-dev.sh | Solo `AppFinanzas/` y `MCP/` responden; README, CHANGELOG, AMBIENTES, `sql/`, `tests/` y `.git/` dan 403. El despliegue sube el `.htaccess` y avisa si algo de eso no da 403 | En DEV se podían descargar los `.md` y los `.sql`, y `tests/integracion.php` se ejecutaba desde la web | La API no cambia. PRD recibe el archivo solo cuando se despliegue PRD |
+
 ## 2026-12-17 — Origen de los movimientos (captura de SMS y notificaciones, fase 1)
 | Funcionalidad | Archivo | Cambio | Motivo | Impacto |
 |---|---|---|---|---|
