@@ -21,7 +21,12 @@ AppFinanzas/
   Inteligencia/          Sugerencias basadas en los datos reales del usuario
   Configuracion/         Parametros, Comentarios (con imágenes y comunidad), Exportar (JSON para IA)
   Estados.php            Catálogo de estados
-sql/                     Migraciones 001–027 (ejecutar en orden; hacer copia de la BD antes)
+MCP/                     Conector MCP remoto para Claude (solo lectura, solo DEV): OAuth 2.1 + 4 herramientas. Ver «Conector MCP».
+  index.php              Rutas: /mcp, /authorize, /token y /.well-known/…
+  lib/                   acceso.php (validación de tokens, también la usa db.php), oauth.php, herramientas.php, comun.php
+  config.mcp.example.php Plantilla (copiar a config.mcp.local.php en el servidor; NO va a git)
+.htaccess                Solo publica AppFinanzas/ y MCP/; todo lo demás responde 403
+sql/                     Migraciones 001–030 (ejecutar en orden; hacer copia de la BD antes)
 tests/run.php            Pruebas de la lógica pura (fechas, ciclos de tarjeta, resumen de inversiones)
 AMBIENTES.md             Cómo separar desarrollo (dev) y producción (prd)
 CHANGELOG.md             Historial de cambios
@@ -51,6 +56,27 @@ La clave viaja en el APK: protege contra accesos casuales, no contra quien decom
 - Errores de validación: HTTP 200 con `{"error":"mensaje"}` (la app lo muestra); autenticación/servidor: 401/500.
 - Gastos, Categorías y Estados conservan respuestas de texto plano por compatibilidad con la app.
 - Dinero: se maneja en la moneda original de cada registro (COP, USD…); nunca se convierte entre monedas.
+
+## Conector MCP (Claude, solo lectura, solo DEV)
+
+Dirección para Claude: `https://<sitio>/DEV/BackEnd_PresupuestosApp/MCP/mcp`, con el `client_id` y el `client_secret`
+configurados.
+
+- **Inicio de sesión:** OAuth 2.1 con PKCE S256. Se entra con el correo y la contraseña de AppFinanzas, con el mismo límite de intentos que `Auth/Login.php` y sin crear sesiones de la app. Solo pueden autorizar los usuarios de `usuarios_permitidos`.
+- **Tokens:**
+  - `mcp_…` (acceso, 1 hora) y `mcpr_…` (renovación, 30 días, rota en cada uso).
+  - En la base solo queda su hash SHA-256.
+  - Si un código o un token de renovación se reutiliza, se revoca toda su familia.
+- **Datos:** 4 herramientas de lectura: `gastos_por_mes`, `gastos_por_categoria`, `saldo` y `presupuesto_vs_real`.
+  - Consultan la API con el mismo token, y `db.php` solo lo acepta en **GET** de `Inicio/Dashboard.php` y `Presupuesto/Gastos.php`. Cualquier otro archivo o método responde 403.
+  - No exponen deudas, inversiones, movimientos sueltos, observaciones ni datos de la cuenta.
+- **Configuración:** `MCP/config.mcp.local.php` (ver `config.mcp.example.php`).
+  - Con `'activo' => false` nadie puede usarlo.
+  - `url_base` debe ser HTTPS y de `/DEV/`; con `/PRD/` el conector no arranca.
+- **Logs:** en `log_dir`, fuera de `public_html`, sin tokens ni claves; se borran a los 30 días.
+- **Revocar todo:** `'activo' => false`, o `UPDATE mcp_tokens SET Revocado = 1;`.
+- **Migración:** `sql/030_mcp_oauth.sql`.
+- **Pruebas:** `tests/mcp.php` (ver su cabecera), con dos servidores locales: la API y el MCP con `tests/mcp_router.php`.
 
 ## Pruebas
 

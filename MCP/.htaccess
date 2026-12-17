@@ -1,0 +1,9 @@
+# Conector MCP: todo lo atiende index.php. lib/ y los archivos de configuración nunca se sirven.
+Options -Indexes
+RewriteEngine On
+# La cabecera Authorization debe llegar a PHP.
+RewriteCond %{HTTP:Authorization} .
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+RewriteRule ^(lib/|config\.|.*\.local\.php$) - [F,L]
+RewriteRule ^index\.php(/|$) - [L]
+RewriteRule ^(.*)$ index.php/$1 [L,QSA]
