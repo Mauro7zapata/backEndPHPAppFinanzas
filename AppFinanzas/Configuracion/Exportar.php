@@ -57,13 +57,15 @@ exp_seccion($out, 'Presupuesto por mes (más recientes primero)', function (&$ou
     $meses = exp_consulta("SELECT idPresupuesto, Mes, Anho, ValorPresupuesto, ExtrasMes FROM presupuestos WHERE IdUsuario = ? ORDER BY Anho DESC, Mes DESC LIMIT " . EXPORTAR_MESES, 'i', $uid);
     if (!$meses) { $out[] = 'Sin presupuestos registrados.'; return; }
     foreach ($meses as $i => $m) {
-        $tot = exp_consulta("SELECT COUNT(*) n, COALESCE(SUM(CostoPrevisto),0) previsto, COALESCE(SUM(valorGastosMovimiento),0) pagado FROM gastos WHERE idPresupuesto = ?", 'i', $m['idPresupuesto'])[0];
+        $tot = exp_consulta("SELECT COUNT(*) n, COALESCE(SUM(g.CostoPrevisto),0) previsto, COALESCE(SUM(" . sqlValorEfectivoGasto() . "),0) pagado
+            FROM gastos g INNER JOIN estados e ON e.idEstado = g.IdEstado WHERE g.idPresupuesto = ? AND e.NombreEstado <> 'No aplica'", 'i', $m['idPresupuesto'])[0];
         $out[] = '';
         $out[] = sprintf('### %04d-%02d — ingreso/presupuesto %s, extras %s, previsto en gastos %s, pagado %s (%d gastos)',
             $m['Anho'], $m['Mes'], exp_cop($m['ValorPresupuesto']), exp_cop($m['ExtrasMes']), exp_cop($tot['previsto']), exp_cop($tot['pagado']), $tot['n']);
-        $cats = exp_consulta("SELECT c.NombreCategoria AS nombre, SUM(g.valorGastosMovimiento) AS pagado, SUM(g.CostoPrevisto) AS previsto
+        $cats = exp_consulta("SELECT c.NombreCategoria AS nombre, SUM(" . sqlValorEfectivoGasto() . ") AS pagado, SUM(g.CostoPrevisto) AS previsto
             FROM gastos g INNER JOIN categoriagastos c ON c.idCategoriaGastos = g.IdCategoria AND c.IdUsuario = ?
-            WHERE g.idPresupuesto = ? GROUP BY c.idCategoriaGastos, c.NombreCategoria ORDER BY pagado DESC, previsto DESC", 'ii', $uid, $m['idPresupuesto']);
+            INNER JOIN estados e ON e.idEstado = g.IdEstado
+            WHERE g.idPresupuesto = ? AND e.NombreEstado <> 'No aplica' GROUP BY c.idCategoriaGastos, c.NombreCategoria ORDER BY pagado DESC, previsto DESC", 'ii', $uid, $m['idPresupuesto']);
         foreach ($cats as $c) $out[] = '- ' . $c['nombre'] . ': pagado ' . exp_cop($c['pagado']) . ', previsto ' . exp_cop($c['previsto']);
         if ($i < 2) { // detalle de gastos solo de los dos meses más recientes
             $out[] = 'Detalle de gastos:';
@@ -125,7 +127,8 @@ exp_seccion($out, 'Inversiones', function (&$out) use ($uid) {
     $out[] = '';
     $out[] = 'Próximas cuotas/pagos de inversiones:';
     $cuotas = exp_consulta("SELECT p.* FROM PlanPagos p INNER JOIN Inversiones i ON i.idInversion = p.idInversion
-        WHERE i.IdUsuario = ? AND p.FechaPrevistaPago >= CURDATE() ORDER BY p.FechaPrevistaPago LIMIT 15", 'i', $uid);
+        LEFT JOIN estados ep ON ep.idEstado = p.IdEstado
+        WHERE i.IdUsuario = ? AND (ep.NombreEstado IS NULL OR ep.NombreEstado <> 'Cobrado') AND p.FechaPrevistaPago >= CURDATE() ORDER BY p.FechaPrevistaPago LIMIT 15", 'i', $uid);
     if (!$cuotas) $out[] = '(ninguna)';
     foreach ($cuotas as $c) $out[] = exp_fila($c);
 });

@@ -123,8 +123,16 @@ function origenLugar($idLugar) {
             'movimientos' => (float)$f['valorGastosMovimiento'], 'aporte' => $aporte, 'excedente' => round((float)$f['excedente'], 2)];
     }
     $movs = historialLugar($idLugar);
+    // Los totales salen de TODOS los usos y ajustes; la lista que se muestra solo trae los 60 más recientes.
     $usado = 0.0; $ajuste = 0.0;
-    foreach ($movs as $m) { if ($m['tipo'] === 'Uso') $usado += $m['valor']; else $ajuste += $m['valor']; }
+    if (separadoTieneUsos()) {
+        $q = $mysql->prepare("SELECT COALESCE(SUM(CASE WHEN Tipo = 'Uso' THEN Valor ELSE 0 END), 0) AS usado, COALESCE(SUM(CASE WHEN Tipo = 'Uso' THEN 0 ELSE Valor END), 0) AS ajuste
+            FROM separado_usos WHERE IdUsuario = ? AND COALESCE(idLugar, 0) = ?");
+        $q->bind_param('ii', $uid, $idLugar);
+        $q->execute();
+        $t = $q->get_result()->fetch_assoc();
+        $usado = (float)$t['usado']; $ajuste = (float)$t['ajuste'];
+    }
     return ['gastos' => $gastos, 'movimientos' => $movs, 'aportado' => round($aportado, 2), 'usado' => round($usado, 2),
         'ajuste' => round($ajuste, 2), 'saldo' => round($aportado + $ajuste - $usado, 2)];
 }
@@ -215,10 +223,18 @@ try {
         case 'eliminar':
             $id = appfinanzas_entero($d['idLugar'] ?? null);
             if ($id === null || $id <= 0) { echo json_encode(['error' => 'Identificador no válido']); break; }
-            $q = $mysql->prepare("DELETE FROM lugares_guardado WHERE idLugar = ? AND IdUsuario = ?");
-            $q->bind_param('ii', $id, $uid);
-            $q->execute();
-            echo json_encode(['deleted' => $q->affected_rows > 0]);
+            $borrado = enTransaccion(function () use ($mysql, $uid, $id) {
+                $antes = saldoSeparadoTotal();
+                $q = $mysql->prepare("DELETE FROM lugares_guardado WHERE idLugar = ? AND IdUsuario = ?");
+                $q->bind_param('ii', $id, $uid);
+                $q->execute();
+                if ($q->affected_rows <= 0) return false;
+                // Los gastos quedan «sin lugar» y su excedente deja de restar: sin este ajuste, borrar el lugar crearía dinero.
+                $dif = round($antes - saldoSeparadoTotal(), 2);
+                if (abs($dif) >= 0.005 && separadoTieneUsos()) registrarMovimientoSeparado(0, 'Ajuste', $dif, date('Y-m-d'), 'Excedente de un lugar eliminado');
+                return true;
+            });
+            echo json_encode(['deleted' => $borrado]);
             break;
 
         case 'usar':

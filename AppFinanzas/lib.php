@@ -54,12 +54,39 @@ function appfinanzas_gasto_es_propio($idGasto) {
     return $existe;
 }
 
+// Ejecuta $f dentro de una transacción: o queda todo, o no queda nada (p. ej. el movimiento sin su abono a la deuda).
+// Si ya hay una abierta por esta misma función, se suma a ella.
+function enTransaccion(callable $f) {
+    global $mysql;
+    static $abierta = false;
+    if ($abierta) return $f();
+    $mysql->begin_transaction();
+    $abierta = true;
+    try {
+        $r = $f();
+        $mysql->commit();
+        return $r;
+    } catch (Throwable $e) {
+        $mysql->rollback();
+        throw $e;
+    } finally {
+        $abierta = false;
+    }
+}
+
+// Valor con signo de un movimiento (alias m): un «Ingreso» es una devolución y RESTA de lo gastado; lo demás suma.
+function sqlValorMovimiento($m = 'm') {
+    return "(CASE WHEN $m.tipoMovimiento = 'Ingreso' THEN -ABS($m.valorMovimiento) ELSE $m.valorMovimiento END)";
+}
+
 // Ajusta el estado del gasto según lo ya abonado mediante movimientos.
 //  - suma >= costo previsto  -> Pagado (y se registra la fecha de pago)
 //  - suma > 0 y < costo previsto     -> En proceso
 //  - suma = 0 (se borraron los movimientos) -> vuelve a Pendiente
 // Guardado: los movimientos son lo que ya gastaste de lo guardado. Sigue en Guardado mientras quede algo
 // apartado y pasa a Pagado al completar el valor; si el pago se deshace y el gasto tenía lugar de guardado, vuelve a Guardado.
+// Devoluciones («Ingreso»): bajan lo gastado, pero no reabren un gasto ya pagado (no se vuelve a deber lo que te devolvieron);
+// por eso el estado se decide con lo pagado (bruto) y los valores con el neto.
 // Acumulado y No aplica los decide el usuario y no se modifican (en Acumulado los movimientos son ahorro, no gasto).
 function sincronizarGasto($idGasto) {
     sincronizarGastoEstado($idGasto);
@@ -73,8 +100,9 @@ function sincronizarGastoEstado($idGasto) {
 
     $colLugar = gastosTieneLugar() ? "g.idLugar" : "NULL";
     $stmt = $mysql->prepare("SELECT g.CostoPrevisto, g.IdEstado, g.idObligacion, e.NombreEstado, $colLugar AS lugar,
-            (SELECT COALESCE(SUM(m.valorMovimiento),0) FROM movimientos m WHERE m.idGasto = g.idGastos) AS total,
-            (SELECT MAX(m.fechaMovimiento) FROM movimientos m WHERE m.idGasto = g.idGastos) AS ultima
+            (SELECT COALESCE(SUM(" . sqlValorMovimiento() . "),0) FROM movimientos m WHERE m.idGasto = g.idGastos) AS total,
+            (SELECT COALESCE(SUM(m.valorMovimiento),0) FROM movimientos m WHERE m.idGasto = g.idGastos AND m.tipoMovimiento <> 'Ingreso') AS bruto,
+            (SELECT MAX(m.fechaMovimiento) FROM movimientos m WHERE m.idGasto = g.idGastos AND m.tipoMovimiento <> 'Ingreso') AS ultima
         FROM gastos g INNER JOIN estados e ON e.idEstado = g.IdEstado
         INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
         WHERE g.idGastos = ? AND p.IdUsuario = ?");
@@ -82,6 +110,11 @@ function sincronizarGastoEstado($idGasto) {
     $stmt->execute();
     $g = $stmt->get_result()->fetch_assoc();
     if (!$g) return;
+    // Los triggers anteriores a la migración 028 suman las devoluciones como gasto: aquí queda siempre el neto.
+    $neto = (float)$g['total'];
+    $q = $mysql->prepare("UPDATE gastos SET valorGastosMovimiento = ? WHERE idGastos = ?");
+    $q->bind_param('di', $neto, $idGasto);
+    $q->execute();
     // Provisión de una obligación anual: nace Pendiente (hay que apartar la plata) y pasa a Acumulado cuando se registra el primer
     // movimiento (lo apartado cuenta como ahorro de la obligación, no como gasto). Sin movimientos vuelve a Pendiente.
     if ($g['idObligacion'] !== null && in_array($g['NombreEstado'], ['Pendiente', 'En proceso', 'Pagado', 'Acumulado'], true)) {
@@ -97,10 +130,11 @@ function sincronizarGastoEstado($idGasto) {
     if (!in_array($g['NombreEstado'], ['Pendiente', 'En proceso', 'Pagado', 'Guardado'], true)) return;
 
     $total = (float)$g['total'];
+    $bruto = (float)$g['bruto'];
     $previsto = (float)$g['CostoPrevisto'];
-    if ($total <= 0) {
+    if ($bruto <= 0) {
         $nuevo = 'Pendiente';
-    } elseif ($previsto > 0 && round($total, 2) >= round($previsto * UMBRAL_PAGADO, 2)) {
+    } elseif ($previsto > 0 && round($bruto, 2) >= round($previsto * UMBRAL_PAGADO, 2)) {
         $nuevo = 'Pagado';
     } else {
         $nuevo = 'En proceso';
@@ -214,14 +248,22 @@ function resincronizarAbonosGasto($idGasto) {
 }
 
 // Registra un movimiento por lo que falta de un gasto (acción "Ya pagué"). Devuelve el valor registrado.
+// Un gasto Pagado no debe nada (aunque después haya tenido una devolución): devuelve 0 y no registra otro pago.
 function registrarPagoGasto($idGasto, $observaciones = null) {
+    return enTransaccion(function () use ($idGasto, $observaciones) { return registrarPagoGastoInterno($idGasto, $observaciones); });
+}
+
+function registrarPagoGastoInterno($idGasto, $observaciones) {
     global $mysql, $uid;
-    $stmt = $mysql->prepare("SELECT g.NombreGasto, g.CostoPrevisto, g.valorGastosMovimiento FROM gastos g
-        INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto WHERE g.idGastos = ? AND p.IdUsuario = ?");
+    // FOR UPDATE: dos toques seguidos en la notificación no registran el pago dos veces.
+    $stmt = $mysql->prepare("SELECT g.NombreGasto, g.CostoPrevisto, g.valorGastosMovimiento, e.NombreEstado FROM gastos g
+        INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
+        INNER JOIN estados e ON e.idEstado = g.IdEstado WHERE g.idGastos = ? AND p.IdUsuario = ? FOR UPDATE");
     $stmt->bind_param('ii', $idGasto, $uid);
     $stmt->execute();
     $g = $stmt->get_result()->fetch_assoc();
     if (!$g) return null;
+    if ($g['NombreEstado'] === 'Pagado') return 0.0;
     $falta = round((float)$g['CostoPrevisto'] - (float)$g['valorGastosMovimiento'], 2);
     if ($falta <= 0) return 0.0;
 
@@ -236,6 +278,64 @@ function registrarPagoGasto($idGasto, $observaciones = null) {
     sincronizarGasto($idGasto);
     sincronizarAbonoMovimiento($idMov);
     return $falta;
+}
+
+// Gasto marcado «Pagado» a mano sin ningún movimiento: registra el que falta. Todo lo gastado se calcula con los movimientos,
+// así que sin él ese dinero no aparecía en «Pagado», inflaba lo que queda y no bajaba la deuda vinculada.
+// Valor: el real si se escribió; si no, el previsto. Devuelve el valor registrado (0 si no hacía falta).
+function completarPagoManual($idGasto) {
+    global $mysql, $uid;
+    $idGasto = (int)$idGasto;
+    $q = $mysql->prepare("SELECT g.NombreGasto, g.CostoPrevisto, g.CostoReal, g.FechaPago, g.idObligacion, e.NombreEstado,
+            (SELECT COUNT(*) FROM movimientos m WHERE m.idGasto = g.idGastos) AS n
+        FROM gastos g INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
+        INNER JOIN estados e ON e.idEstado = g.IdEstado WHERE g.idGastos = ? AND p.IdUsuario = ? FOR UPDATE");
+    $q->bind_param('ii', $idGasto, $uid);
+    $q->execute();
+    $g = $q->get_result()->fetch_assoc();
+    // Los gastos de una obligación no entran: su estado depende de los movimientos (Pendiente -> Acumulado).
+    if (!$g || $g['NombreEstado'] !== 'Pagado' || (int)$g['n'] > 0 || $g['idObligacion'] !== null) return 0.0;
+    $valor = round((float)$g['CostoReal'] > 0 ? (float)$g['CostoReal'] : (float)$g['CostoPrevisto'], 2);
+    if ($valor <= 0) return 0.0;
+    $fecha = appfinanzas_fecha_valida((string)$g['FechaPago']) ? $g['FechaPago'] : date('Y-m-d');
+    $tipo = 'Gasto';
+    $obs = 'Pago registrado al marcar el gasto como Pagado';
+    $ins = $mysql->prepare("INSERT INTO movimientos (tipoMovimiento, valorMovimiento, nombreGasto, observacionMovimiento, fechaMovimiento, idGasto) VALUES (?, ?, ?, ?, ?, ?)");
+    $ins->bind_param('sdsssi', $tipo, $valor, $g['NombreGasto'], $obs, $fecha, $idGasto);
+    $ins->execute();
+    $idMov = $mysql->insert_id;
+    // Sin sincronizarGasto: si el valor real fue menor que el previsto, el gasto sigue Pagado, como lo decidió el usuario.
+    $up = $mysql->prepare("UPDATE gastos SET valorGastosMovimiento = ?, CostoReal = ?, FechaPago = ? WHERE idGastos = ?");
+    $up->bind_param('ddsi', $valor, $valor, $fecha, $idGasto);
+    $up->execute();
+    sincronizarAbonoMovimiento($idMov);
+    return $valor;
+}
+
+// Después de editar un gasto: el estado y lo pagado deben seguir contando la misma historia.
+//  - Pagado sin movimientos -> se registra el movimiento (completarPagoManual).
+//  - Pagado y se subió el previsto por encima de lo pagado -> vuelve a «En proceso»: si no, la diferencia no aparecería por pagar.
+//  - Pendiente / En proceso con pagos -> se recalcula (bajar el previsto hasta lo pagado lo deja Pagado).
+function ajustarGastoEditado($idGasto, $previstoAntes) {
+    global $mysql, $uid;
+    $idGasto = (int)$idGasto;
+    $q = $mysql->prepare("SELECT g.CostoPrevisto, g.idObligacion, e.NombreEstado,
+            (SELECT COUNT(*) FROM movimientos m WHERE m.idGasto = g.idGastos) AS n,
+            (SELECT COALESCE(SUM(m.valorMovimiento),0) FROM movimientos m WHERE m.idGasto = g.idGastos AND m.tipoMovimiento <> 'Ingreso') AS bruto
+        FROM gastos g INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
+        INNER JOIN estados e ON e.idEstado = g.IdEstado WHERE g.idGastos = ? AND p.IdUsuario = ?");
+    $q->bind_param('ii', $idGasto, $uid);
+    $q->execute();
+    $g = $q->get_result()->fetch_assoc();
+    if (!$g || $g['idObligacion'] !== null) return;
+    $previsto = round((float)$g['CostoPrevisto'], 2);
+    $bruto = round((float)$g['bruto'], 2);
+    if ($g['NombreEstado'] === 'Pagado') {
+        if ((int)$g['n'] === 0) completarPagoManual($idGasto);
+        elseif ($previsto > round((float)$previstoAntes, 2) && $bruto < $previsto) sincronizarGastoEstado($idGasto);
+    } elseif (in_array($g['NombreEstado'], ['Pendiente', 'En proceso'], true) && $bruto > 0) {
+        sincronizarGastoEstado($idGasto);
+    }
 }
 
 // ---------------------------------------------------------------- Deudas
@@ -362,12 +462,26 @@ function fechasCicloActual($f) {
     $cubierto = false;
     // Se mira siempre (también con el pago aún por venir): un abono hecho desde el corte ya cubre este pago.
     $desde = $corte ?? $ini;
-    $q = $mysql->prepare("SELECT COALESCE(SUM(Valor),0) AS t FROM movimientos_deuda WHERE idDeuda = ? AND Tipo = 'Abono' AND Fecha >= ?");
+    $usd = deudaTieneMoneda() ? "Moneda = 'USD'" : "0";
+    $q = $mysql->prepare("SELECT COALESCE(SUM(CASE WHEN $usd THEN 0 ELSE Valor END),0) AS cop, COALESCE(SUM(CASE WHEN $usd THEN Valor ELSE 0 END),0) AS usd
+        FROM movimientos_deuda WHERE idDeuda = ? AND Tipo = 'Abono' AND Fecha >= ?");
     $q->bind_param('is', $f['idDeuda'], $desde);
     $q->execute();
-    $cubierto = (float)$q->get_result()->fetch_assoc()['t'] > 0;
+    $t = $q->get_result()->fetch_assoc();
     $q->close();
+    $cubierto = pagoCicloCubierto($f['CuotaMensual'] ?? null, (float)$t['cop'], (float)$t['usd'], (float)($f['saldoActual'] ?? $f['saldo'] ?? 0));
     return ['corte' => $corte, 'pago' => $pago, 'cubierto' => $cubierto];
+}
+
+// ¿Los abonos del ciclo cubren el pago? Con cuota definida hace falta al menos el 90 % de ella (la cuota escrita suele ser
+// aproximada); un abono pequeño no silencia el aviso. Sin cuota, cualquier abono cuenta, como antes.
+// Los abonos en dólares no se comparan con la cuota (está en pesos): solo cubren si en pesos no se debe nada.
+function pagoCicloCubierto($cuota, $abonosCop, $abonosUsd, $saldoCop) {
+    if ((float)$cuota > 0) {
+        if ($abonosCop >= (float)$cuota * 0.9) return true;
+        return $saldoCop <= 0.5 && ($abonosUsd > 0 || $abonosCop > 0);
+    }
+    return $abonosCop > 0 || ($abonosUsd > 0 && $saldoCop <= 0.5);
 }
 
 // Corte del ciclo que se paga en $fechaPago: el último corte estrictamente anterior a esa fecha
@@ -423,9 +537,22 @@ function sqlValorEfectivoGasto($g = 'g', $e = 'e') {
 
 // Lo que un gasto aporta al saldo separado: Guardado = lo apartado que aún no se ha gastado (previsto - movimientos);
 // Acumulado = lo juntado (movimientos); otros estados no separan nada.
+// El aporte al fondo de inversión no entra: ese dinero ya está contado en el fondo (invTotalesFondo).
 function sqlSeparadoGasto($g = 'g', $e = 'e') {
-    return "(CASE WHEN $e.NombreEstado = 'Guardado' THEN GREATEST($g.CostoPrevisto - $g.valorGastosMovimiento, 0)
+    $fondo = gastosTieneAporteFondo() ? "WHEN $e.NombreEstado = 'Acumulado' AND $g.AporteFondo = 1 THEN 0 " : "";
+    return "(CASE $fondo WHEN $e.NombreEstado = 'Guardado' THEN GREATEST($g.CostoPrevisto - $g.valorGastosMovimiento, 0)
         WHEN $e.NombreEstado = 'Acumulado' THEN $g.valorGastosMovimiento ELSE 0 END)";
+}
+
+// Lo pagado en los gastos «Aporte al fondo de inversión» de un presupuesto: es ahorro, no consumo, en cualquier estado.
+function aporteFondoPagado($idPresupuesto) {
+    global $mysql, $uid;
+    if (!gastosTieneAporteFondo()) return 0.0;
+    $q = $mysql->prepare("SELECT COALESCE(SUM(g.valorGastosMovimiento), 0) AS t FROM gastos g INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
+        INNER JOIN estados e ON e.idEstado = g.IdEstado WHERE g.idPresupuesto = ? AND p.IdUsuario = ? AND g.AporteFondo = 1 AND e.NombreEstado <> 'No aplica'");
+    $q->bind_param('ii', $idPresupuesto, $uid);
+    $q->execute();
+    return (float)$q->get_result()->fetch_assoc()['t'];
 }
 
 // Excedente de un gasto conectado a un lugar: lo gastado por encima de lo previsto. Ese dinero sale del lugar (bolsillo),
@@ -537,6 +664,63 @@ function ahorradoObligacion($idObligacion, $cicloInicio) {
         $total += $f ? (float)$f['AhorradoInicial'] : 0.0;
     }
     return $total;
+}
+
+// Cierra el ciclo de una obligación pagada: el vencimiento avanza un año y lo ahorrado empieza de cero.
+// Con $descontar, lo acumulado en el presupuesto sale de los lugares donde estaba guardado (queda como «Uso»), hasta lo que costó
+// ($valor; por defecto el valor estimado, menos lo que ya tenías ahorrado antes de usar la app). Sin eso, el saldo separado
+// seguiría mostrando un dinero que ya se pagó.
+// Devuelve null si no existe, o ['updated' => bool, 'descontado' => x]. Un segundo toque no salta otro año.
+function cerrarCicloObligacion($idObligacion, $descontar = false, $valor = null) {
+    return enTransaccion(function () use ($idObligacion, $descontar, $valor) {
+        global $mysql, $uid;
+        $q = $mysql->prepare("SELECT * FROM obligaciones WHERE idObligacion = ? AND IdUsuario = ? FOR UPDATE");
+        $q->bind_param('ii', $idObligacion, $uid);
+        $q->execute();
+        $o = $q->get_result()->fetch_assoc();
+        if (!$o) return null;
+        if (!obligacionPorPagar($o['FechaVencimiento'], date('Y-m-d'))) return ['updated' => false, 'descontado' => 0.0];
+
+        $descontado = 0.0;
+        if ($descontar && separadoTieneUsos()) {
+            $inicial = (float)($o['AhorradoInicial'] ?? 0);
+            $costo = $valor === null ? (float)$o['ValorEstimado'] : (float)$valor;
+            $porCubrir = max(0.0, $costo - $inicial);
+            $c = new DateTime($o['CicloInicio']);
+            $indice = (int)$c->format('Y') * 12 + (int)$c->format('n');
+            $col = gastosTieneLugar() ? "g.idLugar" : "NULL";
+            $q = $mysql->prepare("SELECT $col AS l, SUM(" . sqlSeparadoGasto() . ") AS t FROM gastos g
+                INNER JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto
+                INNER JOIN estados e ON e.idEstado = g.IdEstado AND e.IdUsuario = p.IdUsuario
+                WHERE g.idObligacion = ? AND p.IdUsuario = ? AND e.NombreEstado = 'Acumulado' AND (p.Anho * 12 + p.Mes) >= ?
+                GROUP BY l HAVING t > 0 ORDER BY t DESC");
+            $q->bind_param('iii', $idObligacion, $uid, $indice);
+            $q->execute();
+            $hoy = date('Y-m-d'); $tipo = 'Uso'; $nota = mb_substr('Pago de ' . $o['Nombre'], 0, 250, 'UTF-8');
+            foreach ($q->get_result()->fetch_all(MYSQLI_ASSOC) as $f) {
+                $v = round(min((float)$f['t'], $porCubrir - $descontado), 2);
+                if ($v <= 0) break;
+                $ins = $mysql->prepare("INSERT INTO separado_usos (IdUsuario, idLugar, Fecha, Tipo, Valor, Nota) VALUES (?, ?, ?, ?, ?, ?)");
+                $ins->bind_param('iissds', $uid, $f['l'], $hoy, $tipo, $v, $nota);
+                $ins->execute();
+                $descontado += $v;
+            }
+        }
+        // El ciclo nuevo empieza el mes FINANCIERO siguiente (con inicio el 28, el 28 de septiembre ya es octubre).
+        [$m, $a] = mesFinanciero(date('Y-m-d'), parametroApp('dia_inicio_mes'));
+        $ciclo = date('Y-m-d', mktime(0, 0, 0, $m + 1, 1, $a));
+        $inicial = obligacionesTieneAhorroInicial() ? ", AhorradoInicial = 0" : "";
+        $up = $mysql->prepare("UPDATE obligaciones SET FechaVencimiento = DATE_ADD(FechaVencimiento, INTERVAL 1 YEAR), CicloInicio = ?$inicial WHERE idObligacion = ? AND IdUsuario = ?");
+        $up->bind_param('sii', $ciclo, $idObligacion, $uid);
+        $up->execute();
+        return ['updated' => $up->affected_rows > 0, 'descontado' => round($descontado, 2)];
+    });
+}
+
+// ¿Tiene sentido pagar hoy una obligación que vence en $vencimiento? Si falta más de 300 días, ese ciclo ya se cerró
+// (doble toque, o notificación vieja): pagarla otra vez la mandaría dos años adelante.
+function obligacionPorPagar($vencimiento, $hoy) {
+    return (int)(new DateTime($hoy))->diff(new DateTime($vencimiento))->format('%r%a') <= 300;
 }
 
 // true si existe la migración 023 (gastos.AporteFondo).
@@ -804,6 +988,7 @@ function evaluarCierrePresupuesto($idPresupuesto) {
             reabrirPresupuesto($idPresupuesto); // deja el estado «En curso» explícito
         }
     } catch (mysqli_sql_exception $e) {
+        if (in_array((int)$e->getCode(), [1205, 1213], true)) throw $e; // bloqueo: MySQL ya deshizo la transacción, no se puede seguir
         error_log('[AppFinanzas] evaluarCierrePresupuesto: ' . $e->getMessage());
     }
 }
@@ -820,6 +1005,7 @@ function evaluarCierrePorGasto($idGasto) {
         $f = $stmt->get_result()->fetch_assoc();
         if ($f) evaluarCierrePresupuesto((int)$f['idPresupuesto']);
     } catch (mysqli_sql_exception $e) {
+        if (in_array((int)$e->getCode(), [1205, 1213], true)) throw $e;
         error_log('[AppFinanzas] evaluarCierrePorGasto: ' . $e->getMessage());
     }
 }

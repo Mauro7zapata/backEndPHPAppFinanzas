@@ -10,7 +10,9 @@ header('Content-Type: application/json; charset=utf-8');
 //   GET  Obligaciones.php?detalle=ID    -> movimientos y gastos del presupuesto vinculados a la obligación (acumulado y pagos)
 //   POST Obligaciones.php (JSON)        -> accion: crear | actualizar | eliminar | pagar
 //
-// "pagar" cierra el ciclo: el vencimiento avanza un año y el conteo de lo ahorrado empieza de nuevo.
+// "pagar" cierra el ciclo: el vencimiento avanza un año y el conteo de lo ahorrado empieza de nuevo. Opcionales:
+//   descontarSeparado: true -> lo acumulado para la obligación se descuenta del saldo separado (ya se gastó en el pago)
+//   valorPagado: N          -> lo que costó de verdad (por defecto, el valor estimado); tope de lo que se descuenta
 
 function validarObligacion($d) {
     if (trim($d['nombre'] ?? '') === '' || mb_strlen($d['nombre'], 'UTF-8') > 90) return 'El nombre es obligatorio (máx. 90 caracteres)';
@@ -133,13 +135,15 @@ function procesarObligacion($d) {
                 $notas = $d['notas'] ?? null;
                 $activa = array_key_exists('activa', $d) ? ($d['activa'] ? 1 : 0) : 1;
                 if ($accion === 'crear') {
-                    // El ciclo empieza el mes actual: lo provisionado antes de crear la obligación no se cuenta.
-                    $ciclo = date('Y-m-01');
+                    // El ciclo empieza el mes financiero actual: lo provisionado antes de crear la obligación no se cuenta.
+                    [$mf, $af] = mesFinanciero(date('Y-m-d'), parametroApp('dia_inicio_mes'));
+                    $ciclo = sprintf('%04d-%02d-01', $af, $mf);
                     $stmt = $mysql->prepare("INSERT INTO obligaciones (Nombre, IdCategoria, ValorEstimado, FechaVencimiento, CicloInicio, Activa, Notas, IdUsuario) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
                     $stmt->bind_param('sidssisi', $d['nombre'], $d['idCategoria'], $d['valorEstimado'], $d['fechaVencimiento'], $ciclo, $activa, $notas, $uid);
                     $stmt->execute();
-                    guardarAhorroInicial($mysql->insert_id, $d);
-                    echo json_encode(['id' => $mysql->insert_id]);
+                    $idNueva = $mysql->insert_id; // antes de otra consulta: después, insert_id ya vale 0
+                    guardarAhorroInicial($idNueva, $d);
+                    echo json_encode(['id' => $idNueva]);
                 } else {
                     $idObl = appfinanzas_entero($d['idObligacion'] ?? null);
                     if ($idObl === null) { echo json_encode(['error' => 'Identificador no válido']); return; }
@@ -166,17 +170,10 @@ function procesarObligacion($d) {
             case 'pagar':
                 $id = appfinanzas_entero($d['idObligacion'] ?? null);
                 if ($id === null) { echo json_encode(['error' => 'Identificador no válido']); return; }
-                $ciclo = date('Y-m-01', strtotime('first day of next month'));
-                $stmt = $mysql->prepare("UPDATE obligaciones SET FechaVencimiento = DATE_ADD(FechaVencimiento, INTERVAL 1 YEAR), CicloInicio = ? WHERE idObligacion = ? AND IdUsuario = ?");
-                $stmt->bind_param('sii', $ciclo, $id, $uid);
-                $stmt->execute();
-                $actualizado = $stmt->affected_rows > 0;
-                if (obligacionesTieneAhorroInicial()) { // al cerrar el ciclo el avance previo se acaba
-                    $r = $mysql->prepare("UPDATE obligaciones SET AhorradoInicial = 0 WHERE idObligacion = ? AND IdUsuario = ?");
-                    $r->bind_param('ii', $id, $uid);
-                    $r->execute();
-                }
-                echo json_encode(['updated' => $actualizado]);
+                $v = $d['valorPagado'] ?? null;
+                if ($v !== null && (!is_numeric($v) || $v < 0 || $v >= 1000000000)) { echo json_encode(['error' => 'El valor pagado no es válido']); return; }
+                $r = cerrarCicloObligacion($id, !empty($d['descontarSeparado']), $v);
+                echo json_encode($r ?? ['updated' => false]);
                 break;
 
             default:
@@ -194,7 +191,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 } elseif (isset($_GET['detalle'])) {
     detalleObligacion((int)appfinanzas_entero($_GET['detalle']));
 } else {
-    $mes = appfinanzas_entero($_GET['mes'] ?? null) ?: (int)date('n');
-    $anho = appfinanzas_entero($_GET['anho'] ?? null) ?: (int)date('Y');
+    [$mesF, $anhoF] = mesFinanciero(date('Y-m-d'), parametroApp('dia_inicio_mes'));
+    $mes = appfinanzas_entero($_GET['mes'] ?? null) ?: $mesF;
+    $anho = appfinanzas_entero($_GET['anho'] ?? null) ?: $anhoF;
     listarObligaciones($mes, $anho);
 }

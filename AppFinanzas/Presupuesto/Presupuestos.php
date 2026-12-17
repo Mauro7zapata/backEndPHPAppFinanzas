@@ -89,6 +89,15 @@ function editarPresupuesto($data) {
         return;
     }
 
+    // Los extras con concepto mandan: escribir aquí un total menor los borraría del presupuesto aunque sigan en la lista.
+    try {
+        $x = $mysql->prepare("SELECT COALESCE(SUM(x.Valor),0) AS t FROM presupuesto_ingresos_extra x INNER JOIN presupuestos p ON p.idPresupuesto = x.idPresupuesto
+            WHERE p.Anho = ? AND p.Mes = ? AND p.IdUsuario = ?");
+        $x->bind_param("iii", $d["anho"], $d["mes"], $uid);
+        $x->execute();
+        $d["extras"] = max($d["extras"], (int)$x->get_result()->fetch_assoc()['t']);
+    } catch (mysqli_sql_exception $e) { if ((int)$e->getCode() !== 1146) throw $e; /* migración 020 pendiente */ }
+
     $stmt = $mysql->prepare("UPDATE presupuestos SET ValorPresupuesto = ?, ExtrasMes = ? WHERE Anho = ? AND Mes = ? AND IdUsuario = ?");
     $stmt->bind_param("iiiii", $d["valor"], $d["extras"], $d["anho"], $d["mes"], $uid);
 

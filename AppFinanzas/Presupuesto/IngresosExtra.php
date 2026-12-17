@@ -6,7 +6,9 @@ header('Content-Type: application/json; charset=utf-8');
 
 // Ingresos extra de un presupuesto, con su concepto (migración 020). presupuestos.ExtrasMes se mantiene como la suma.
 //
-//   GET  IngresosExtra.php?idPresupuesto=N -> {ingresos:[{idIngresoExtra, concepto, valor, fecha}], total}
+// Los extras escritos antes de existir el detalle no tienen concepto: se conservan aparte (sinConcepto = ExtrasMes - detalle).
+//
+//   GET  IngresosExtra.php?idPresupuesto=N -> {ingresos:[{idIngresoExtra, concepto, valor, fecha}], sinConcepto, total}
 //   POST (JSON) accion: crear {idPresupuesto, concepto, valor, fecha?} | eliminar {idIngresoExtra}
 //        Responde {ingresos, total} actualizados.
 
@@ -18,24 +20,35 @@ function extrasLista($idPresupuesto) {
         WHERE idPresupuesto = ? AND IdUsuario = ? ORDER BY COALESCE(Fecha, DATE(FechaCreacion)) DESC, idIngresoExtra DESC");
     $q->bind_param('ii', $idPresupuesto, $uid);
     $q->execute();
-    $total = 0;
+    $detalle = 0;
     $lista = [];
     foreach ($q->get_result()->fetch_all(MYSQLI_ASSOC) as $f) {
-        $total += (int)$f['Valor'];
+        $detalle += (int)$f['Valor'];
         $lista[] = ['idIngresoExtra' => (int)$f['idIngresoExtra'], 'concepto' => $f['Concepto'], 'valor' => (int)$f['Valor'], 'fecha' => $f['Fecha']];
     }
-    return ['ingresos' => $lista, 'total' => $total];
+    $q = $mysql->prepare("SELECT COALESCE(ExtrasMes, 0) AS t FROM presupuestos WHERE idPresupuesto = ? AND IdUsuario = ?");
+    $q->bind_param('ii', $idPresupuesto, $uid);
+    $q->execute();
+    $sin = max(0, (int)($q->get_result()->fetch_assoc()['t'] ?? 0) - $detalle);
+    return ['ingresos' => $lista, 'sinConcepto' => $sin, 'total' => $detalle + $sin];
 }
 
-// Deja presupuestos.ExtrasMes igual a la suma del detalle y devuelve la lista.
-function extrasSincronizar($idPresupuesto) {
+// Aplica $cambio (alta o baja en el detalle) y deja ExtrasMes = detalle + lo que no tenía concepto antes del cambio.
+function extrasCambiar($idPresupuesto, callable $cambio) {
+    return enTransaccion(function () use ($idPresupuesto, $cambio) {
     global $mysql, $uid;
-    $r = extrasLista($idPresupuesto);
-    $t = $r['total'];
+    $b = $mysql->prepare("SELECT 1 FROM presupuestos WHERE idPresupuesto = ? AND IdUsuario = ? FOR UPDATE");
+    $b->bind_param('ii', $idPresupuesto, $uid);
+    $b->execute();
+    $b->get_result();
+    $sin = extrasLista($idPresupuesto)['sinConcepto'];
+    $cambio();
+    $t = $sin + array_sum(array_column(extrasLista($idPresupuesto)['ingresos'], 'valor'));
     $u = $mysql->prepare("UPDATE presupuestos SET ExtrasMes = ? WHERE idPresupuesto = ? AND IdUsuario = ?");
     $u->bind_param('iii', $t, $idPresupuesto, $uid);
     $u->execute();
-    return $r;
+    return extrasLista($idPresupuesto);
+    });
 }
 
 function extrasProcesar($d) {
@@ -53,8 +66,7 @@ function extrasProcesar($d) {
             elseif (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fecha) || !strtotime($fecha)) { echo json_encode(['error' => 'La fecha no es válida']); return; }
             $ins = $mysql->prepare("INSERT INTO presupuesto_ingresos_extra (idPresupuesto, IdUsuario, Concepto, Valor, Fecha) VALUES (?, ?, ?, ?, ?)");
             $ins->bind_param('iisis', $idp, $uid, $concepto, $valor, $fecha);
-            $ins->execute();
-            echo json_encode(extrasSincronizar($idp));
+            echo json_encode(extrasCambiar($idp, function () use ($ins) { $ins->execute(); }));
             break;
 
         case 'eliminar':
@@ -67,8 +79,7 @@ function extrasProcesar($d) {
             if (!$f) { echo json_encode(['error' => 'No se encontró el ingreso']); return; }
             $del = $mysql->prepare("DELETE FROM presupuesto_ingresos_extra WHERE idIngresoExtra = ? AND IdUsuario = ?");
             $del->bind_param('ii', $id, $uid);
-            $del->execute();
-            echo json_encode(extrasSincronizar((int)$f['idPresupuesto']));
+            echo json_encode(extrasCambiar((int)$f['idPresupuesto'], function () use ($del) { $del->execute(); }));
             break;
 
         default:

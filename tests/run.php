@@ -97,5 +97,25 @@ igual(0.1, progresoDeuda(1000000, 0, 0, 900000), 'ajuste que baja la deuda cuent
 igual(1.0, progresoDeuda(1000000, 0, 0, 0), 'pagada del todo = 100 %');
 igual(0.0, progresoDeuda(1000000, 0, 0, 1200000), 'saldo mayor que la base no da avance negativo');
 
+echo "pagoCicloCubierto\n";
+igual(false, pagoCicloCubierto(500000, 100000, 0, 9900000), 'un abono pequeño no cubre la cuota');
+igual(true, pagoCicloCubierto(500000, 455000, 0, 9500000), 'desde el 90 % de la cuota sí');
+igual(true, pagoCicloCubierto(null, 1, 0, 9500000), 'sin cuota definida cuenta cualquier abono');
+igual(false, pagoCicloCubierto(500000, 0, 900, 2000000), 'un abono en dólares no cubre la cuota en pesos');
+igual(true, pagoCicloCubierto(null, 0, 50, 0), 'si solo debe dólares, el abono en dólares cubre');
+igual(true, pagoCicloCubierto(500000, 80000, 0, 0), 'si el abono dejó la deuda en cero, está cubierta');
+igual(false, pagoCicloCubierto(500000, 0, 0, 0), 'sin abonos no hay nada cubierto');
+
+echo "obligacionPorPagar\n";
+igual(true, obligacionPorPagar('2026-12-31', '2026-12-16'), 'vence pronto');
+igual(true, obligacionPorPagar('2026-11-01', '2026-12-16'), 'ya venció');
+igual(false, obligacionPorPagar('2027-12-31', '2026-12-16'), 'recién pagada: vence en un año');
+
+echo "invDiaAncla\n";
+igual(31, invDiaAncla('2027-02-28', '2027-01-31'), 'febrero corto: vuelve al 31');
+igual(30, invDiaAncla('2027-02-28', '2026-11-30'), 'préstamo del 30');
+igual(28, invDiaAncla('2027-02-28', '2027-01-15'), 'fecha movida a fin de mes a propósito');
+igual(10, invDiaAncla('2027-03-10', '2027-01-31'), 'fecha movida por el usuario');
+
 echo "\n$total pruebas, $fallos fallas\n";
 exit($fallos > 0 ? 1 : 0);

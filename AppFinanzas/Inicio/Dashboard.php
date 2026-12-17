@@ -104,6 +104,7 @@ if ($p) {
         if ($f['estado'] === 'En proceso') $presupuesto['enProceso'] += (int)$f['n'];
         if ($f['estado'] === 'Pagado') $presupuesto['pagados'] += (int)$f['n'];
     }
+    $presupuesto['ahorrado'] += aporteFondoPagado($idPresupuesto); // lo que pasó al fondo de inversión es ahorro, no consumo
     // Saldo separado de hoy: todo lo guardado/acumulado en todos los meses, menos lo que ya usaste (migración 014) ± ajustes.
     $presupuesto['separadoSaldo'] = saldoSeparadoTotal();
     $presupuesto['gastadoConsumo'] = $presupuesto['pagado'] - $presupuesto['ahorrado'];
@@ -125,18 +126,20 @@ if ($p) {
         }
     }
 
-    $stmt = $mysql->prepare("SELECT COUNT(*) AS n, COALESCE(SUM(g.CostoPrevisto - g.valorGastosMovimiento),0) AS falta
+    $stmt = $mysql->prepare("SELECT COUNT(*) AS n, COALESCE(SUM(GREATEST(g.CostoPrevisto - g.valorGastosMovimiento, 0)),0) AS falta
         FROM gastos g INNER JOIN estados e ON e.idEstado = g.IdEstado AND e.IdUsuario = ?
         WHERE g.idPresupuesto = ? AND e.NombreEstado IN ('Pendiente','En proceso') AND g.FechaLimite IS NOT NULL AND g.FechaLimite < ?");
     $stmt->bind_param('iis', $uid, $idPresupuesto, $hoyTxt);
     $stmt->execute();
     $v = $stmt->get_result()->fetch_assoc();
     $presupuesto['vencidos'] = (int)$v['n'];
-    $presupuesto['valorVencido'] = max(0.0, (float)$v['falta']);
+    $presupuesto['valorVencido'] = (float)$v['falta'];
 
-    $stmt = $mysql->prepare("SELECT c.NombreCategoria AS nombre, SUM(g.valorGastosMovimiento) AS valor
+    // Mismo valor que «Pagado» (Guardado cuenta lo apartado, No aplica no cuenta): así los porcentajes son de la misma cifra.
+    $stmt = $mysql->prepare("SELECT c.NombreCategoria AS nombre, SUM(" . sqlValorEfectivoGasto() . ") AS valor
         FROM gastos g INNER JOIN categoriagastos c ON c.idCategoriaGastos = g.IdCategoria AND c.IdUsuario = ?
-        WHERE g.idPresupuesto = ? GROUP BY c.idCategoriaGastos, c.NombreCategoria HAVING valor > 0 ORDER BY valor DESC LIMIT 5");
+        INNER JOIN estados e ON e.idEstado = g.IdEstado AND e.IdUsuario = c.IdUsuario
+        WHERE g.idPresupuesto = ? AND e.NombreEstado <> 'No aplica' GROUP BY c.idCategoriaGastos, c.NombreCategoria HAVING valor > 0 ORDER BY valor DESC LIMIT 5");
     $stmt->bind_param('ii', $uid, $idPresupuesto);
     $stmt->execute();
     foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $c) {
@@ -154,7 +157,8 @@ for ($k = 5; $k >= 0; $k--) {
 $desdeIdx = $tendencia[0]['anho'] * 12 + $tendencia[0]['m'];
 $hastaIdx = $anho * 12 + $mes;
 $stmt = $mysql->prepare("SELECT p.Anho, p.Mes, p.ValorPresupuesto + COALESCE(p.ExtrasMes,0) AS total,
-        COALESCE((SELECT SUM(g.valorGastosMovimiento) FROM gastos g WHERE g.idPresupuesto = p.idPresupuesto),0) AS gastado
+        COALESCE((SELECT SUM(" . sqlValorEfectivoGasto() . ") FROM gastos g INNER JOIN estados e ON e.idEstado = g.IdEstado
+            WHERE g.idPresupuesto = p.idPresupuesto AND e.NombreEstado <> 'No aplica'),0) AS gastado
     FROM presupuestos p WHERE p.IdUsuario = ? AND p.Anho * 12 + p.Mes BETWEEN ? AND ?");
 $stmt->bind_param('iii', $uid, $desdeIdx, $hastaIdx);
 $stmt->execute();
@@ -167,26 +171,30 @@ foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $r) {
 $tendencia = array_map(function ($t) { return ['mes' => $t['mes'], 'gastado' => $t['gastado'], 'presupuesto' => $t['presupuesto']]; }, $tendencia);
 
 // ------------------------------------------------------------------ deudas
-$deudas = ['total' => 0.0, 'tarjetas' => 0.0, 'prestamos' => 0.0, 'informales' => 0.0, 'cantidad' => 0, 'proximoPago' => null, 'cupoUsado' => null];
+// totalUsd va aparte: los dólares nunca se suman a los pesos.
+$deudas = ['total' => 0.0, 'totalUsd' => 0.0, 'tarjetas' => 0.0, 'prestamos' => 0.0, 'informales' => 0.0, 'cantidad' => 0, 'proximoPago' => null, 'cupoUsado' => null];
 // «Lo que viene» solo muestra lo que vence dentro de la anticipación configurada (por defecto 3 días) y lo ya vencido;
 // lo lejano no se muestra para no saturar. Se cambia en Configuración → Avisos y fechas (dias_aviso_pagos).
 $ventanaAgenda = parametroApp('dias_aviso_pagos');
 $agenda = [];
-$stmt = $mysql->prepare("SELECT d.*, " . sqlSaldoDeuda() . " AS saldo FROM deudas d WHERE d.IdUsuario = ? AND d.Activa = 1");
+$stmt = $mysql->prepare("SELECT d.*, " . sqlSaldoDeuda() . " AS saldo, " . sqlSaldoDeuda('USD') . " AS saldoUsd FROM deudas d WHERE d.IdUsuario = ? AND d.Activa = 1");
 $stmt->bind_param('i', $uid);
 $stmt->execute();
 $cupoTotal = 0.0; $cupoUsado = 0.0;
 foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $d) {
     $saldo = max(0.0, (float)$d['saldo']);
+    $saldoUsd = max(0.0, round((float)$d['saldoUsd'], 2));
+    $soloUsd = $saldo <= 0 && $saldoUsd > 0;
     $deudas['cantidad']++;
     $deudas['total'] += $saldo;
+    $deudas['totalUsd'] += $saldoUsd;
     if ($d['Tipo'] === 'Tarjeta') {
         $deudas['tarjetas'] += $saldo;
         if ($d['CupoTotal'] > 0) { $cupoTotal += (float)$d['CupoTotal']; $cupoUsado += $saldo; }
     } elseif ($d['Tipo'] === 'Prestamo') $deudas['prestamos'] += $saldo;
     else $deudas['informales'] += $saldo;
 
-    if ($saldo > 0 && $d['DiaPago']) {
+    if (($saldo > 0 || $soloUsd) && $d['DiaPago']) {
         $f = proximaFechaDia($d['DiaPago']);
         // Si ya se abonó desde el corte (el pago de este ciclo está cubierto), no se avisa de ese pago: el siguiente es el del mes que viene.
         // Es la misma regla que usa la pantalla de Deudas («pagoCubierto»), para que ambas pantallas digan lo mismo.
@@ -196,9 +204,9 @@ foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $d) {
         }
         if ($f && dias_hasta($f) <= 30) {
             if (dias_hasta($f) <= $ventanaAgenda) {
-                $valor = $d['CuotaMensual'] !== null ? (float)$d['CuotaMensual'] : null;
+                $valor = $soloUsd ? $saldoUsd : ($d['CuotaMensual'] !== null ? (float)$d['CuotaMensual'] : null);
                 $agenda[] = ['tipo' => 'deuda', 'id' => (int)$d['idDeuda'], 'titulo' => 'Pago de ' . $d['Nombre'], 'fecha' => $f,
-                    'dias' => dias_hasta($f), 'valor' => $valor, 'entra' => false];
+                    'dias' => dias_hasta($f), 'valor' => $valor, 'entra' => false, 'moneda' => $soloUsd ? 'USD' : 'COP'];
             }
             if ($deudas['proximoPago'] === null || $f < $deudas['proximoPago']['fecha']) {
                 $deudas['proximoPago'] = ['nombre' => $d['Nombre'], 'fecha' => $f, 'dias' => dias_hasta($f)];
@@ -261,7 +269,7 @@ foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $c) {
 }
 
 // Pagos pendientes del presupuesto que se está viendo (solo de ese mes; deudas, cobros y obligaciones no dependen del mes).
-$stmt = $mysql->prepare("SELECT g.idGastos, g.NombreGasto, g.CostoPrevisto, g.valorGastosMovimiento, g.FechaLimite, pr.Mes AS mesP, pr.Anho AS anhoP
+$stmt = $mysql->prepare("SELECT g.idGastos, g.idDeuda, g.NombreGasto, g.CostoPrevisto, g.valorGastosMovimiento, g.FechaLimite, pr.Mes AS mesP, pr.Anho AS anhoP
     FROM gastos g INNER JOIN presupuestos pr ON pr.idPresupuesto = g.idPresupuesto AND pr.IdUsuario = ?
     INNER JOIN estados e ON e.idEstado = g.IdEstado AND e.IdUsuario = pr.IdUsuario
     WHERE e.NombreEstado IN ('Pendiente','En proceso') AND g.FechaLimite IS NOT NULL AND pr.Mes = ? AND pr.Anho = ?
@@ -270,7 +278,11 @@ $stmt = $mysql->prepare("SELECT g.idGastos, g.NombreGasto, g.CostoPrevisto, g.va
 $hastaGastos = date('Y-m-d', strtotime('+' . $ventanaAgenda . ' days'));
 $stmt->bind_param('iiis', $uid, $mes, $anho, $hastaGastos);
 $stmt->execute();
-foreach ($stmt->get_result()->fetch_all(MYSQLI_ASSOC) as $g) {
+$gastosAgenda = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+// El pago de una deuda que ya está en la lista como gasto del presupuesto es EL MISMO pago: se muestra una sola vez.
+$conGasto = array_filter(array_map('intval', array_column($gastosAgenda, 'idDeuda')));
+$agenda = array_values(array_filter($agenda, function ($i) use ($conGasto) { return $i['tipo'] !== 'deuda' || !in_array($i['id'], $conGasto, true); }));
+foreach ($gastosAgenda as $g) {
     $agenda[] = ['tipo' => 'gasto', 'id' => (int)$g['idGastos'], 'mes' => (int)$g['mesP'], 'anho' => (int)$g['anhoP'], 'titulo' => $g['NombreGasto'], 'fecha' => $g['FechaLimite'],
         'dias' => dias_hasta($g['FechaLimite']), 'valor' => max(0.0, (float)$g['CostoPrevisto'] - (float)$g['valorGastosMovimiento']), 'entra' => false];
 }

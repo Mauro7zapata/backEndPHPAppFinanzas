@@ -309,6 +309,12 @@ function mensajeErrorGasto($accion, mysqli_sql_exception $e) {
     return "Error al $accion el gasto. Verifica los datos (fechas y valores)." . $detalle;
 }
 
+// Sin fecha límite = NULL. Con cadena vacía MySQL guardaba '0000-00-00' (que aparecía vencida) o rechazaba el gasto, según su modo.
+function fechaLimiteGasto($data) {
+    $f = trim((string)($data['FechaLimite'] ?? ''));
+    return $f === '' || strpos($f, '0000-00-00') === 0 ? null : $f;
+}
+
 function insertarGastos($data) {
     global $mysql, $uid;
 
@@ -320,6 +326,9 @@ function insertarGastos($data) {
 
     // FechaPago vacía = sin pago: la columna es NOT NULL, se guarda '0000-00-00'.
     if (!isset($data['FechaPago']) || $data['FechaPago'] === '' || $data['FechaPago'] === '0000-00-00') { $data['FechaPago'] = '0000-00-00'; }
+
+    $data['FechaLimite'] = fechaLimiteGasto($data);
+    if (($data['CostoReal'] ?? '') === '') $data['CostoReal'] = 0;
 
     // Consultar idPresupuesto
     $mes = $data['Mes'] ?? null;
@@ -369,12 +378,15 @@ function insertarGastos($data) {
     );
 
     try {
-        $stmt->execute();
-        $idNuevo = $mysql->insert_id;
-        vincularDeudaGasto($idNuevo, $data);
-        vincularObligacionGasto($idNuevo, $data);
-        asignarLugarGasto($idNuevo, $data);
-        evaluarCierrePresupuesto($idPresupuesto);
+        enTransaccion(function () use ($mysql, $stmt, $data, $idPresupuesto) {
+            $stmt->execute();
+            $idNuevo = $mysql->insert_id;
+            vincularDeudaGasto($idNuevo, $data);
+            vincularObligacionGasto($idNuevo, $data);
+            asignarLugarGasto($idNuevo, $data);
+            completarPagoManual($idNuevo); // nace Pagado: se registra su movimiento
+            evaluarCierrePresupuesto($idPresupuesto);
+        });
         echo "Gasto insertado correctamente.";
     } catch (mysqli_sql_exception $e) {
         error_log('[AppFinanzas] insertarGastos: ' . $e->getMessage());
@@ -394,6 +406,9 @@ function editarGastos($data) {
 
     // FechaPago vacía = sin pago: la columna es NOT NULL, se guarda '0000-00-00'.
     if (!isset($data['FechaPago']) || $data['FechaPago'] === '' || $data['FechaPago'] === '0000-00-00') { $data['FechaPago'] = '0000-00-00'; }
+
+    $data['FechaLimite'] = fechaLimiteGasto($data);
+    if (($data['CostoReal'] ?? '') === '') $data['CostoReal'] = 0;
 
     // El gasto, la categoría, el estado y la deuda deben ser del usuario.
     if (!appfinanzas_gasto_es_propio($data['id'])) {
@@ -427,11 +442,16 @@ function editarGastos($data) {
     );
 
     try {
-        $stmt->execute();
-        vincularDeudaGasto($data['id'], $data);
-        vincularObligacionGasto($data['id'], $data);
-        asignarLugarGasto($data['id'], $data);
-        evaluarCierrePorGasto($data['id']);
+        enTransaccion(function () use ($mysql, $stmt, $data) {
+            $idGasto = (int)$data['id'];
+            $antes = (float)($mysql->query("SELECT CostoPrevisto FROM gastos WHERE idGastos = $idGasto")->fetch_assoc()['CostoPrevisto'] ?? 0);
+            $stmt->execute();
+            vincularDeudaGasto($idGasto, $data);
+            vincularObligacionGasto($idGasto, $data);
+            asignarLugarGasto($idGasto, $data);
+            ajustarGastoEditado($idGasto, $antes);
+            evaluarCierrePorGasto($idGasto);
+        });
         echo "Gasto actualizado correctamente.";
     } catch (mysqli_sql_exception $e) {
         error_log('[AppFinanzas] editarGastos: ' . $e->getMessage());
