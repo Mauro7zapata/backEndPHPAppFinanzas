@@ -274,7 +274,24 @@ $suma = (float)uno("SELECT SUM(ABS(g.valorGastosMovimiento - COALESCE((SELECT SU
     FROM gastos g JOIN presupuestos p ON p.idPresupuesto = g.idPresupuesto WHERE p.IdUsuario = $uid");
 casi(0, $suma, 'ningún gasto quedó descuadrado de sus movimientos');
 
-echo "10. Exportar\n";
+echo "10. Centavos en compras, en pesos y en dólares\n";
+$g10 = gasto(0, 'Compra con centavos', 12500.50);
+casi(12500.50, uno("SELECT CostoPrevisto FROM gastos WHERE idGastos = $g10"), 'el gasto guarda los centavos');
+mov($g10, 12500.10);
+casi('En proceso', estadoDe($g10), 'si faltan 40 centavos no queda Pagado');
+mov($g10, 0.40);
+casi('Pagado', estadoDe($g10), 'al completar los centavos queda Pagado');
+casi(12500.50, uno("SELECT valorGastosMovimiento FROM gastos WHERE idGastos = $g10"), 'y suma exacto');
+$t10 = post('Deudas/Deudas.php', ['accion' => 'crear', 'nombre' => 'Tarjeta centavos', 'tipo' => 'Tarjeta', 'saldoInicial' => 0.25, 'saldoInicialUsd' => 12.50])['id'];
+post('Deudas/Deudas.php', ['accion' => 'movimiento', 'idDeuda' => $t10, 'tipo' => 'Cargo', 'valor' => 12500.50, 'fecha' => $hoy, 'moneda' => 'COP']);
+post('Deudas/Deudas.php', ['accion' => 'movimiento', 'idDeuda' => $t10, 'tipo' => 'Cargo', 'valor' => 12.99, 'fecha' => $hoy, 'moneda' => 'USD']);
+casi(12500.75, deuda($t10)['saldoActual'], 'compra en pesos con centavos en la tarjeta');
+casi(25.49, deuda($t10)['saldoUsd'], 'compra en dólares con centavos en la tarjeta');
+$g11 = gasto(0, 'Compra en dólares', 54125.45);
+$m11 = mov($g11, 54125.45, 'Gasto', ['moneda' => 'USD', 'valorOriginal' => 12.99])['id'];
+casi([54125.45, 12.99, 4166.7013], array_map('floatval', $bd->query("SELECT valorMovimiento, ValorOriginal, TasaCambio FROM movimientos WHERE idMovimiento = $m11")->fetch_row()), 'movimiento en dólares: pesos, dólares y tasa exactos');
+
+echo "11. Exportar\n";
 $txt = get('Configuracion/Exportar.php')['texto'];
 $p = tablero()['presupuesto'];
 casi(true, strpos($txt, 'previsto en gastos $' . number_format($p['previsto'], 0, ',', '.') . ' COP, pagado $' . number_format($p['pagado'], 0, ',', '.')) !== false, 'el archivo exportado dice el mismo previsto y pagado que el Inicio');
