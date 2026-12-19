@@ -27,5 +27,5 @@ Regla: `config.local.php` nunca se sube a git ni se sobrescribe al desplegar.
 - Android Studio → *Build Variants* → elegir `devDebug` (pruebas) o `prdDebug` / `prdRelease` (real).
 - Las URLs están en `app/src/dev/.../Util/Config.kt` y `app/src/prd/.../Util/Config.kt`.
 - La variante `dev` se instala junto a la real (sufijo `.dev`, nombre «Presupuesto DEV»); cada una con su sesión y datos.
-- Google Sign-In: en Google Cloud agrega un cliente Android para `com.oruam.presupuestopersonal.dev` (mismo SHA-1) o en dev usa correo y contraseña.
+- Google Sign-In: en Google Cloud agrega un cliente Android para `com.lobodigital.appfinanzas.dev` (mismo SHA-1) o en dev usa correo y contraseña.
 - El APK/AAB que se publica o reparte es siempre `prdRelease`.
